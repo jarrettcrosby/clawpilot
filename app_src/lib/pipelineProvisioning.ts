@@ -1217,13 +1217,22 @@ function dashboardValueWrites() {
       majorDimension: 'ROWS' as const,
       values: [
         ['Stage', ...opportunityStages],
-        ...opportunityStages.map((stage, rowIndex) => [
-          stage,
-          ...opportunityStages.map((_, seriesIndex) => {
-            const seriesColumn = columnName(DASHBOARD_STAGE_HELPER_COLUMN_INDEX + 1 + seriesIndex)
-            return `=IF($S${5 + rowIndex}=${seriesColumn}$4,COUNTIFS(Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,$S${5 + rowIndex}),NA())`
-          }),
-        ]),
+        ...opportunityStages.map((stage, rowIndex) => {
+          const row = 5 + rowIndex
+          const stageCount = `COUNTIFS(Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,$S${row})`
+          // The legacy chart label is Closed, but the current board writes Won.
+          // Group those stages without changing any lifecycle status or loss reporting.
+          const count = stage === 'Closed'
+            ? `${stageCount}+COUNTIFS(Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,"Won")`
+            : stageCount
+          return [
+            stage,
+            ...opportunityStages.map((_, seriesIndex) => {
+              const seriesColumn = columnName(DASHBOARD_STAGE_HELPER_COLUMN_INDEX + 1 + seriesIndex)
+              return `=IF($S${row}=${seriesColumn}$4,${count},NA())`
+            }),
+          ]
+        }),
       ],
     },
     {

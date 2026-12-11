@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
 import { resolve } from 'node:path'
+import { runInNewContext } from 'node:vm'
 
 const source = readFileSync(resolve(process.cwd(), 'app_src/lib/pipelineProvisioning.ts'), 'utf8')
 const projectionSource = readFileSync(resolve(process.cwd(), 'app_src/lib/crm/workbookProjection.ts'), 'utf8')
@@ -146,7 +148,23 @@ for (const label of ['Direct Mail', 'LinkedIn', 'Email', 'Call', 'In Person', 'N
 }
 assert.match(dashboardWrites, /const opportunityStages = OPPORTUNITY_STAGE_PALETTE\.map/)
 assert.match(dashboardWrites, /\['Stage', \.\.\.opportunityStages\]/)
-assert.match(dashboardWrites, /=IF\(\$S\$\{5 \+ rowIndex\}=\$\{seriesColumn\}\$4,COUNTIFS/)
+const stageHelpers = runInNewContext(stripTypeScriptTypes(`
+  ${source.slice(source.indexOf('const DASHBOARD_STAGE_HELPER_COLUMN_INDEX'), source.indexOf('const DASHBOARD_LAST_VISIBLE_COLUMN_INDEX'))}
+  ${source.slice(source.indexOf('const OPPORTUNITY_STAGE_PALETTE'), source.indexOf('function orderedDropdownKeys'))}
+  ${source.slice(source.indexOf('function columnName'), source.indexOf('export async function replaceManagedPipelineDropdowns'))}
+  ${dashboardWrites}
+  dashboardValueWrites().find(({ range }) => range === "'Dashboard'!S4").values
+`))
+const chartCount = (row, column, stage) =>
+  `=IF($S${row}=${column}$4,COUNTIFS(Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,$S${row})${stage === 'Closed'
+    ? '+COUNTIFS(Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,"Won")'
+    : ''},NA())`
+assert.equal(stageHelpers[7][0], 'Closed')
+assert.equal(stageHelpers[7][7], chartCount(11, 'Z', 'Closed'), 'Closed combines the legacy Closed and current Won stages')
+assert.equal(stageHelpers[8][8], chartCount(12, 'AA', 'Closed Delayed'), 'Closed Delayed stays separate')
+assert.equal(stageHelpers[9][9], chartCount(13, 'AB', 'Loss'), 'Loss remains a stage count, not a status count')
+assert.equal(stageHelpers[5][5], chartCount(9, 'X', 'Proposal'), 'open-stage counts are unchanged')
+assert.doesNotMatch(stageHelpers.flat().join('\n'), /Opportunities!\$F\$5:\$F/, 'the stage chart must never count the Status column')
 assert.match(source, /Interactions: \['Priority', 'Type', 'Owner', 'Organization', 'Agent', 'Date', 'Opportunity', 'Contact', 'Notes'\]/)
 assert.match(dashboardWrites, /Interactions!\$C\$5:\$C/)
 assert.match(dashboardWrites, /Interactions!\$G\$5:\$G/)
