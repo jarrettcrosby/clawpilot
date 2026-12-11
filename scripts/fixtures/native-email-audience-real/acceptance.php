@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-// Real installed SuiteCRM 8.10.1 + its MariaDB schema only. No native class,
+// Real installed SuiteCRM + its MariaDB schema only. No native class,
 // method, DB manager, ACL controller or relationship implementation is mocked.
 $fixtureAppRoot='/app';
 if (defined('CLAWPILOT_NATIVE_INITIAL_APP_ROOT')) {
@@ -11,8 +11,16 @@ if (defined('CLAWPILOT_NATIVE_INITIAL_APP_ROOT')) {
     }
     $fixtureAppRoot=CLAWPILOT_NATIVE_INITIAL_APP_ROOT;
 }
-if (PHP_SAPI !== 'cli' || trim((string) file_get_contents($fixtureAppRoot.'/VERSION')) !== '8.10.1') {
-    throw new RuntimeException('The pinned installed SuiteCRM 8.10.1 fixture is required');
+$fixtureSourceVersion='8.10.1';
+if (getenv('CLAWPILOT_NATIVE_FIXTURE_SHARED_EMAIL_ONLY')==='1'
+    &&defined('CLAWPILOT_NATIVE_HELPERS_ONLY')&&CLAWPILOT_NATIVE_HELPERS_ONLY===true&&$fixtureAppRoot==='/app') {
+    $fixtureSourceVersion=getenv('CLAWPILOT_NATIVE_FIXTURE_SOURCE_VERSION');
+    if (!in_array($fixtureSourceVersion,['8.10.1','8.10.2'],true)) {
+        throw new RuntimeException('An explicit pinned shared Email fixture source is required');
+    }
+}
+if (PHP_SAPI !== 'cli' || trim((string) file_get_contents($fixtureAppRoot.'/VERSION')) !== $fixtureSourceVersion) {
+    throw new RuntimeException('The exact pinned installed SuiteCRM fixture is required');
 }
 if (!chdir($fixtureAppRoot.'/public/legacy') || !is_file('config.php')) {
     throw new RuntimeException('An installed disposable SuiteCRM legacy runtime is required');

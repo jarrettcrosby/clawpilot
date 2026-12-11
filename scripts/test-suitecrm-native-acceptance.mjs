@@ -11,17 +11,18 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { createDisposablePostgresRuntime, disposablePostgresDockerArgs, DISPOSABLE_POSTGRES_LABEL, DISPOSABLE_POSTGRES_OWNER_LABEL } from './lib/disposable-postgres-docker.mjs'
 import { runNativeAppPostgresAcceptance, assertCombinedNativeScaleHandoff, nativeFixtureScaleEmailCount } from './lib/native-app-postgres-acceptance.mjs'
 import { runStorageGuard } from './local-storage-guard.mjs'
-import { nativeRuntimeFixtureProfile } from './lib/native-runtime-fixture-profile.mjs'
+import { nativeDatabaseFixtureProfile, nativeRuntimeFixtureProfile, nativeSourceFixtureProfile } from './lib/native-runtime-fixture-profile.mjs'
 
-const VERSION = '8.10.1'
-const ZIP_SHA = 'b72da32ca7702452537cdd11e1157bc41a283accdadca66ef88f42684a571ef7'
-const DATABASE = 'mariadb:11.4.13'
 const LABEL = 'com.clawpilot.native-email-acceptance'
 const options = Object.fromEntries(process.argv.slice(2).map(argument => {
   const match = argument.match(/^--(source-zip|output)=(.+)$/)
   if (match) return [match[1], match[2]]
   const runtime=argument.match(/^--runtime-php=(8\.3\.(?:35|36))$/)
   if(runtime)return ['runtime-php',runtime[1]]
+  const database=argument.match(/^--runtime-mariadb=(11\.4\.(?:13|14))$/)
+  if(database)return ['runtime-mariadb',database[1]]
+  const source=argument.match(/^--source-version=(8\.10\.(?:1|2))$/)
+  if(source)return ['source-version',source[1]]
   const scale=argument.match(/^--scale-email-count=(318|334)$/)
   if(scale)return ['scale-email-count',Number(scale[1])]
   if (argument === '--golden-only') return ['golden-only', true]
@@ -29,10 +30,14 @@ const options = Object.fromEntries(process.argv.slice(2).map(argument => {
   if (argument === '--remediation-candidate') return ['remediation-candidate', true]
   if (argument === '--require-authority-scale') return ['require-authority-scale', true]
   if (argument === '--app-postgres') return ['app-postgres', true]
-  throw new Error('Use --source-zip=/absolute/SuiteCRM-8.10.1.zip [--runtime-php=8.3.35|8.3.36] [--output=/absolute/result.json] [--shared-email-only | --golden-only | --remediation-candidate [--scale-email-count=318|334] [--require-authority-scale] [--app-postgres]]')
+  throw new Error('Use --source-zip=/absolute/SuiteCRM.zip [--source-version=8.10.1|8.10.2] [--runtime-php=8.3.35|8.3.36] [--runtime-mariadb=11.4.13|11.4.14] [--output=/absolute/result.json] [--shared-email-only | --golden-only | --remediation-candidate [--scale-email-count=318|334] [--require-authority-scale] [--app-postgres]]')
 }))
 const runtimeProfile=nativeRuntimeFixtureProfile(options['runtime-php']),RUNTIME=runtimeProfile.image
+const databaseProfile=nativeDatabaseFixtureProfile(options['runtime-mariadb']),DATABASE=databaseProfile.image
+const sourceProfile=nativeSourceFixtureProfile(options['source-version']),VERSION=sourceProfile.version,ZIP_SHA=sourceProfile.sha256
 const scaleEmailCount=nativeFixtureScaleEmailCount(options['scale-email-count'])
+assert.ok((VERSION==='8.10.1'&&databaseProfile.version==='11.4.13')||options['shared-email-only'],
+  'The reviewed 8.10.2 and MariaDB 11.4.14 profiles are shared Email fixtures only; legacy authority fixtures keep their original exact profile')
 assert.ok(!(options['shared-email-only'] && (options['golden-only'] || options['remediation-candidate'])), 'Shared Email runs on a fresh stock install only')
 assert.ok(!(options['golden-only'] && options['remediation-candidate']), 'Remediation requires the complete unchanged baseline first')
 assert.ok(!options['require-authority-scale'] || options['remediation-candidate'], 'Scale release gate requires the full remediation candidate')
@@ -43,7 +48,7 @@ const archive = realpathSync(options['source-zip'])
 const archiveStat = lstatSync(archive)
 assert.ok(archiveStat.isFile() && archiveStat.uid === process.getuid() && archiveStat.size < 180_000_000,
   'Source archive must be a bounded regular file owned by the current user')
-assert.equal(createHash('sha256').update(readFileSync(archive)).digest('hex'), ZIP_SHA, 'Only the pinned official 8.10.1 release is admitted')
+assert.equal(createHash('sha256').update(readFileSync(archive)).digest('hex'), ZIP_SHA, `Only the pinned official ${VERSION} release is admitted`)
 if (options.output) {
   assert.ok(isAbsolute(options.output) && options.output.endsWith('.json'))
   const parent = lstatSync(dirname(options.output))
@@ -217,7 +222,8 @@ try {
       await new Promise(resolve => setTimeout(resolve, 250))
     }
   }
-  assert.match(dbVersion, /^11\.4\.13-MariaDB/)
+  assert.match(dbVersion, new RegExp(`^${databaseProfile.version.replaceAll('.', '\\.')}\\-MariaDB(?:-|$)`),
+    'The running MariaDB server must match the explicitly selected patch, not just its image tag')
   const db = inspectContainer(dbName)
   assert.ok(db.Mounts.every(mount => mount.Type !== 'volume'), 'No anonymous database volume may exist')
   assert.equal(Object.keys(db.HostConfig.PortBindings || {}).length, 0)
@@ -248,6 +254,7 @@ try {
     '--workdir', '/app',
     '--mount', `type=bind,source=${join(root, 'suitecrm')},target=/source/suitecrm,readonly`,
     '--mount', `type=bind,source=${fixture},target=/fixture,readonly`, '--mount', `type=bind,source=${verifier},target=/source/email-audience,readonly`,
+    '--env', `CLAWPILOT_NATIVE_FIXTURE_SOURCE_VERSION=${VERSION}`,
     ...(options['shared-email-only'] ? ['--env', 'CLAWPILOT_NATIVE_FIXTURE_SHARED_EMAIL_ONLY=1',
       '--mount', `type=bind,source=${resolve('services/suitecrm/native-email-shared-repair-cli.php')},target=/source/native-email-shared-repair-cli.php,readonly`,
       '--mount', `type=bind,source=${scopePackage},target=/source/native-email-scope,readonly`,
@@ -299,6 +306,7 @@ try {
     // PHP deprecation noise hide the actual failure in a bounded tool response.
     if (options.output) writeFileSync(options.output.replace(/\.json$/, '.failed.json'), `${JSON.stringify({
       version: 1, mode: 'failed-native-acceptance', sourceVersion: VERSION, sourceZipSha256: ZIP_SHA,
+      databaseProfile: databaseProfile.version, databaseReference: DATABASE,
       scaleEmailCount: options['remediation-candidate'] ? scaleEmailCount : null,
       fixtureHashes, candidateHashes, isolatedNetwork: true, hostPorts: 0,
       capturedAt: new Date().toISOString(), output,
@@ -310,7 +318,12 @@ try {
   // result artifact. Console output is a compact stage-by-stage result only.
   process.stdout.write(output.split('\n').filter(line => /^(?:PASS |[A-Z_]+PASSED=)/.test(line)).join('\n') + '\n')
   if (options['shared-email-only']) {
-    assert.match(output, /^NATIVE_SHARED_EMAIL_ACCEPTANCE_PASSED=1$/m, 'Stock write, relationship histories, permissions and retry must all pass')
+    if(VERSION==='8.10.2'){
+      assert.match(output,/^NATIVE_SHARED_WORKER_ACCEPTANCE_PASSED=1$/m,
+        '8.10.2 ordinary worker, stock OAuth, relationship histories, unchanged policy and retry must all pass')
+      assert.doesNotMatch(output,/^NATIVE_SHARED_EMAIL_ACCEPTANCE_PASSED=1$/m,
+        'The ordinary worker fixture does not attest historical recovery')
+    }else assert.match(output, /^NATIVE_SHARED_EMAIL_ACCEPTANCE_PASSED=1$/m, 'Stock write, relationship histories, permissions and retry must all pass')
   } else {
     assert.match(output, /CLAWPILOT_NATIVE_EMAIL_GOLDEN=/, 'Actual native save/readback golden must execute')
     if (!options['golden-only']) assert.match(output, /REAL_SUITECRM_ACCEPTANCE_PASSED=/, 'No mocked or partial run counts as native acceptance')
@@ -356,6 +369,7 @@ try {
   }
   const receipt = { version: 1, sourceVersion: VERSION, sourceZipSha256: ZIP_SHA, sourceHashes, fixtureHashes, candidateHashes, issuerFixtureHash, capabilityFixtureHash,
     runtimeImage: appImage.id, databaseImage: dbImage.id, phpVersion: appImage.phpVersion, databaseVersion: dbVersion,
+    databaseProfile: databaseProfile.version, databaseReference: DATABASE,
     isolatedNetwork: !options['app-postgres'],nativeNetworkIsolated:true,hostPorts: options['app-postgres'] ? 1 : 0,
     postgresEndpoint: options['app-postgres'] ? 'ephemeral-loopback-only-default-docker-bridge' : null,
     combinedAppPostgres,requiredAuthorityScale: Boolean(options['require-authority-scale']),
