@@ -243,6 +243,14 @@ function sharedFixtureRepairCli(mysqli $db,array $profile,User $admin,bool $temp
         'projectionFingerprint'=>ClawPilotNativeEmailAuthorityContract::digest($projection),
         'slotFingerprint'=>hash('sha256','isolated-cli-slot'),'nonce'=>hash('sha256','isolated-cli-nonce')];
     try {
+        // The live app worker has an explicitly reviewed 11.4.14 profile. The
+        // separate historical CLI keeps its original 11.4.13-only authority.
+        if(str_starts_with($origin['server_version'],'11.4.14-MariaDB')) {
+            sharedFixtureExpectHold(static fn()=>cp_shared_repair_read($db,$pins,$slot,$projection,'inspect',null),'unknown_database_profile');
+            must(rows("SELECT id_c FROM emails_cstm WHERE global_id_c='gi9800005'")===[],'Legacy CLI refusal must not create an Email');
+            fwrite(STDOUT,"PASS legacy repair CLI remains refused on MariaDB 11.4.14 with no synthetic Email written\n");
+            return;
+        }
         $inspect=cp_shared_repair_read($db,$pins,$slot,$projection,'inspect',null);
         must($inspect['state']==='absent'&&$inspect['journalReady']===true
             &&strlen($inspect['evidenceFingerprint'])===64&&str_ends_with($inspect['observedAt'],'Z'),'Actual CLI locked absence evidence');
@@ -265,7 +273,7 @@ function sharedFixtureRepairCli(mysqli $db,array $profile,User $admin,bool $temp
 
 (static function () use ($sugar_config): void {
 try {
-    $profile=['database'=>'suitecrm_native_test','profile'=>'suitecrm-8.10.1-mariadb-11.4.13-v1'];
+    $profile=['database'=>'suitecrm_native_test','profile'=>ClawPilotNativeEmailTransaction::SHARED_PROFILE];
     must(realpath('.')==='/app/public/legacy' && ($sugar_config['dbconfig']['db_name']??null)===$profile['database']
         && ($sugar_config['dbconfig']['db_host_name']??null)==='db','Fresh synthetic database only');
     $_REQUEST=[];
