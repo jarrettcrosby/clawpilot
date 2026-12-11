@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { resolve } from 'node:path'
 import { runInNewContext } from 'node:vm'
+import { workbookStagePlan } from '../app_src/lib/pipeline/workbookStages.mjs'
 
 const source = readFileSync(resolve(process.cwd(), 'app_src/lib/pipelineProvisioning.ts'), 'utf8')
 const projectionSource = readFileSync(resolve(process.cwd(), 'app_src/lib/crm/workbookProjection.ts'), 'utf8')
@@ -11,6 +12,8 @@ const crmPersistence = readFileSync(resolve(process.cwd(), 'app_src/lib/persiste
 const legacySource = readFileSync(resolve(process.cwd(), 'app_src/lib/pipelineLegacyWorkbook.ts'), 'utf8')
 const rebuildRoute = readFileSync(resolve(process.cwd(), 'app_src/app/api/crm/workbook/rebuild/route.ts'), 'utf8')
 const pipelineDocs = readFileSync(resolve(process.cwd(), 'docs/modules/pipeline-and-sync.md'), 'utf8')
+const outboxSource = readFileSync(resolve(process.cwd(), 'app_src/lib/pipelineOutboxWorker.ts'), 'utf8')
+const pipelinePersistence = readFileSync(resolve(process.cwd(), 'app_src/lib/persistence/pipeline.ts'), 'utf8')
 
 for (const tutorialText of [
   'Only the Opportunities tab is operator-editable.',
@@ -114,7 +117,7 @@ assert.match(chartRequestBlock, /fontName: 'Roboto'/)
 assert.match(chartRequestBlock, /widthPixels: 440/)
 assert.match(chartRequestBlock, /heightPixels: 250/)
 for (const chartContract of [
-  { title: 'Opportunities by stage', start: 3, end: 13, row: 9, column: 1, type: 'BAR', helper: 'DASHBOARD_STAGE_HELPER_COLUMN_INDEX' },
+  { title: 'Opportunities by stage', start: 3, end: '4 + plan.stages.length', row: 9, column: 1, type: 'BAR', helper: 'DASHBOARD_STAGE_HELPER_COLUMN_INDEX' },
   { title: 'Interactions, last 3 calendar months', start: 3, end: 7, row: 9, column: 7, type: 'COLUMN', helper: 'DASHBOARD_INTERACTION_HELPER_COLUMN_INDEX' },
   { title: 'Potential Revenue by Stage, Next 2 Quarters', start: 3, end: 10, row: 24, column: 1, type: 'COLUMN', helper: 'DASHBOARD_FORECAST_STAGE_HELPER_COLUMN_INDEX' },
   { title: 'Potential vs probable value', start: 3, end: 10, row: 24, column: 7, type: 'COLUMN', helper: 'DASHBOARD_FORECAST_VALUE_HELPER_COLUMN_INDEX' },
@@ -146,24 +149,40 @@ const dashboardWrites = source.slice(
 for (const label of ['Direct Mail', 'LinkedIn', 'Email', 'Call', 'In Person', 'Note', 'Campaign', 'Other']) {
   assert.match(dashboardWrites, new RegExp(`label: '${label}'`))
 }
-assert.match(dashboardWrites, /const opportunityStages = OPPORTUNITY_STAGE_PALETTE\.map/)
+assert.match(dashboardWrites, /const opportunityStages = plan.stages/)
 assert.match(dashboardWrites, /\['Stage', \.\.\.opportunityStages\]/)
 const stageHelpers = runInNewContext(stripTypeScriptTypes(`
-  ${source.slice(source.indexOf('const DASHBOARD_STAGE_HELPER_COLUMN_INDEX'), source.indexOf('const DASHBOARD_LAST_VISIBLE_COLUMN_INDEX'))}
   ${source.slice(source.indexOf('const OPPORTUNITY_STAGE_PALETTE'), source.indexOf('function orderedDropdownKeys'))}
   ${source.slice(source.indexOf('function columnName'), source.indexOf('export async function replaceManagedPipelineDropdowns'))}
   ${dashboardWrites}
-  dashboardValueWrites().find(({ range }) => range === "'Dashboard'!S4").values
-`))
+  dashboardValueWrites(workbookStagePlan(['Proposal','Negotiation','Won','Loss','Customer review'])).find(({ range }) => range === "'Dashboard'!S4").values
+`), { workbookStagePlan })
+const customStages = ['Proposal','Negotiation','Won','Loss','Customer review']
+const plan = workbookStagePlan(customStages)
+const generatedWrites = runInNewContext(stripTypeScriptTypes(`
+  ${source.slice(source.indexOf('function columnName'), source.indexOf('export async function replaceManagedPipelineDropdowns'))}
+  ${dashboardWrites}
+  dashboardValueWrites(plan)
+`), { workbookStagePlan, plan })
+const forecast = generatedWrites.find(write => write.range === "'Dashboard'!AH4")
+assert.ok(forecast, 'forecast starts after the expanded stage and interaction helpers')
+assert.equal(forecast.values[0].slice(1).join('|'), customStages.join('|'), 'every configured stage is a forecast series')
+assert.equal(forecast.values.length, 7, 'six forecast months and one header')
+for (const row of forecast.values.slice(1)) {
+  assert.equal(row.length, 1 + customStages.length)
+  assert.match(row[2], /Opportunities!\$G\$5:\$G,AJ\$4/, 'Negotiation uses its own series header')
+  for (const terminal of ['Won','Lost','Closed','Abandoned']) {
+    assert.ok(row[2].includes(`Opportunities!$F$5:$F,"<>${terminal}"`), 'both forecast charts exclude terminal lifecycle statuses')
+  }
+}
+assert.ok(generatedWrites.some(write => write.range === "'Dashboard'!AN4"), 'potential/probable helpers do not overlap stage revenue')
 const chartCount = (row, column, stage) =>
-  `=IF($S${row}=${column}$4,COUNTIFS(Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,$S${row})${stage === 'Closed'
-    ? '+COUNTIFS(Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,"Won")'
-    : ''},NA())`
-assert.equal(stageHelpers[7][0], 'Closed')
-assert.equal(stageHelpers[7][7], chartCount(11, 'Z', 'Closed'), 'Closed combines the legacy Closed and current Won stages')
-assert.equal(stageHelpers[8][8], chartCount(12, 'AA', 'Closed Delayed'), 'Closed Delayed stays separate')
-assert.equal(stageHelpers[9][9], chartCount(13, 'AB', 'Loss'), 'Loss remains a stage count, not a status count')
-assert.equal(stageHelpers[5][5], chartCount(9, 'X', 'Proposal'), 'open-stage counts are unchanged')
+  `=IF($S${row}=${column}$4,COUNTIFS(Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,$S${row}),NA())`
+assert.equal(stageHelpers[2][0], 'Negotiation')
+assert.equal(stageHelpers[2][2], chartCount(6, 'U'), 'Negotiation has an actual chart series')
+assert.equal(stageHelpers[3][3], chartCount(7, 'V'), 'Won is retained as its own current app stage')
+assert.equal(stageHelpers[4][4], chartCount(8, 'W'), 'Loss remains a stage count, not a status count')
+assert.equal(stageHelpers[5][5], chartCount(9, 'X'), 'custom stages are not omitted')
 assert.doesNotMatch(stageHelpers.flat().join('\n'), /Opportunities!\$F\$5:\$F/, 'the stage chart must never count the Status column')
 assert.match(source, /Interactions: \['Priority', 'Type', 'Owner', 'Organization', 'Agent', 'Date', 'Opportunity', 'Contact', 'Notes'\]/)
 assert.match(dashboardWrites, /Interactions!\$C\$5:\$C/)
@@ -197,7 +216,7 @@ assert.doesNotMatch(
   /Interactions!\$G\$5:\$G,"<="&\$\$\{interactionMonthColumn\}/,
   'interaction month range must not stop at midnight on the final day',
 )
-assert.match(dashboardWrites, /const forecastStages = \['Closed', 'Closed Delayed', 'Proposal', 'Demo', 'Needs Analysis', 'Qualified Lead', 'Identified Lead'\]/)
+assert.match(dashboardWrites, /const forecastStages = plan.stages/)
 assert.match(dashboardWrites, /forecastStageRows/)
 assert.match(dashboardWrites, /=SUMIFS\(Opportunities!\$J\$5:\$J/)
 assert.match(dashboardWrites, /Potential|forecastValueRows/)
@@ -242,16 +261,22 @@ assert.match(
 )
 assert.match(source, /const DASHBOARD_MATERIAL =/)
 assert.match(source, /fontFamily: 'Roboto Mono'/)
-for (const range of ['S4', 'AC4', 'AL4', 'AT4']) {
+for (const range of ['S4']) {
   assert.ok(dashboardWrites.includes(`'Dashboard'!${range}`), `Dashboard helper write missing ${range}`)
 }
+assert.match(dashboardWrites, /range: `'Dashboard'!\$\{interactionMonthColumn\}4`/)
+assert.match(dashboardWrites, /range: `'Dashboard'!\$\{forecastMonthColumn\}4`/)
+assert.match(dashboardWrites, /range: `'Dashboard'!\$\{forecastValueMonthColumn\}4`/)
 assert.match(source, /const DASHBOARD_HELPER_COLUMN_INDEX = 15/)
-assert.match(source, /const DASHBOARD_STAGE_HELPER_COLUMN_INDEX = 18/)
-assert.match(source, /const DASHBOARD_INTERACTION_HELPER_COLUMN_INDEX = 28/)
 assert.match(source, /const interactionSeriesColors = \[[^\]]*'#78909C'\]/)
-assert.match(source, /const DASHBOARD_FORECAST_STAGE_HELPER_COLUMN_INDEX = 37/)
-assert.match(source, /const DASHBOARD_FORECAST_VALUE_HELPER_COLUMN_INDEX = 45/)
-assert.match(source, /const DASHBOARD_HELPER_END_COLUMN_INDEX = 48/)
+assert.match(configureBlock, /const dashboardPlan = workbookStagePlan/)
+assert.match(configureBlock, /const DASHBOARD_HELPER_END_COLUMN_INDEX = dashboardPlan.endColumn/)
+assert.match(configureBlock, /catalogFromDropdownRows\(configuredDropdownRows\).stage/)
+assert.match(configureBlock, /currentStageResult.values/, 'removed catalog stages still used by deals remain represented')
+assert.match(outboxSource, /await replaceManagedPipelineDropdowns\([\s\S]*?await configurePipelineTabs\(managedRuntime, context.sheetId\)/)
+assert.match(outboxSource, /await pushDropdownsToSheet\(catalog,[\s\S]*?await configureLegacyPipelineTabs\(context.sheetId\)/)
+assert.match(crmPersistence, /export async function upsertPipelineCatalogProductInPostgres[\s\S]*?syncPipelineProductDropdownCatalogInPostgres/)
+assert.match(pipelinePersistence, /operation: 'patch_dropdowns',[\s\S]*?payload: \{ catalog: catalogPatch, catalogRevision:/)
 assert.match(source, /properties: \{ hiddenByUser: true \}/)
 assert.match(source, /hideGridlines: true/)
 assert.match(source, /tabColor: googleColor\(WORKBOOK_TAB_COLORS\[title\]\)/)

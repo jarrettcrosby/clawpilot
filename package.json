@@ -210,7 +210,7 @@
     "test:measurement-preferences": "node --experimental-strip-types --test app_src/tests/measurements/measurements.test.ts && node scripts/test-measurement-preferences.mjs",
     "test:pipeline-opportunities": "node scripts/test-pipeline-opportunity-workflow.mjs && node scripts/test-suitecrm-opportunity-stage.mjs",
     "test:pipeline-reporting": "node --experimental-strip-types --test app_src/tests/crm/pipeline-currency.test.ts && node scripts/test-pipeline-reporting.mjs && node scripts/test-pipeline-reporting-route.mjs && node scripts/test-pipeline-reporting-postgres.mjs && node scripts/test-pipeline-reporting-ui.mjs",
-    "test:pipeline-workbook": "node scripts/test-pipeline-workbook-dashboard.mjs && node scripts/test-pipeline-initial-crm-projection.mjs && node scripts/test-pipeline-workbook-bootstrap-safety.mjs && node scripts/test-pipeline-share-notifications.mjs",
+    "test:pipeline-workbook": "node scripts/test-pipeline-workbook-stages.mjs && node scripts/test-pipeline-workbook-dashboard.mjs && node scripts/test-pipeline-initial-crm-projection.mjs && node scripts/test-pipeline-workbook-bootstrap-safety.mjs && node scripts/test-pipeline-share-notifications.mjs",
     "test:pipeline-workbook-postgres": "node scripts/test-pipeline-initial-crm-projection.mjs --postgres",
     "test:pipeline-brief": "node scripts/test-pipeline-brief-insights.mjs",
     "test:suitecrm-interactions": "node scripts/test-suitecrm-interaction-ingestion.mjs && npm run test:native-email-access-repair && npm run test:native-email-publication && npm run test:native-email-historical-recovery && npm run test:suitecrm-shared-email-worker",
