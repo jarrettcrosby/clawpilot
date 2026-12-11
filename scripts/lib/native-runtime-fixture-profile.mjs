@@ -12,7 +12,8 @@ export function nativeRuntimeFixtureProfile(version='8.3.35'){
 
 const databases=Object.freeze({
   '11.4.13':Object.freeze({image:'mariadb:11.4.13',version:'11.4.13'}),
-  '11.4.14':Object.freeze({image:'mariadb:11.4.14',version:'11.4.14'}),
+  // Production's observed OCI index, not a later rebuild of the same patch tag.
+  '11.4.14':Object.freeze({image:'mariadb:11.4.14@sha256:3142de550b6cd60c30636e2b260eb2f923fe10a5675e88dc86a8ea09eacda8c5',version:'11.4.14'}),
 })
 export function nativeDatabaseFixtureProfile(version='11.4.13'){
   assert.ok(typeof version==='string'&&Object.hasOwn(databases,version),'Select an explicit supported MariaDB fixture profile: 11.4.13 or 11.4.14')

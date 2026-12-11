@@ -305,7 +305,8 @@ try {
     // Preserve the complete isolated diagnostic privately, but do not let stock
     // PHP deprecation noise hide the actual failure in a bounded tool response.
     if (options.output) writeFileSync(options.output.replace(/\.json$/, '.failed.json'), `${JSON.stringify({
-      version: 1, mode: 'failed-native-acceptance', sourceVersion: VERSION, sourceZipSha256: ZIP_SHA, databaseProfile: databaseProfile.version,
+      version: 1, mode: 'failed-native-acceptance', sourceVersion: VERSION, sourceZipSha256: ZIP_SHA,
+      databaseProfile: databaseProfile.version, databaseReference: DATABASE,
       scaleEmailCount: options['remediation-candidate'] ? scaleEmailCount : null,
       fixtureHashes, candidateHashes, isolatedNetwork: true, hostPorts: 0,
       capturedAt: new Date().toISOString(), output,
@@ -317,7 +318,12 @@ try {
   // result artifact. Console output is a compact stage-by-stage result only.
   process.stdout.write(output.split('\n').filter(line => /^(?:PASS |[A-Z_]+PASSED=)/.test(line)).join('\n') + '\n')
   if (options['shared-email-only']) {
-    assert.match(output, /^NATIVE_SHARED_EMAIL_ACCEPTANCE_PASSED=1$/m, 'Stock write, relationship histories, permissions and retry must all pass')
+    if(VERSION==='8.10.2'){
+      assert.match(output,/^NATIVE_SHARED_WORKER_ACCEPTANCE_PASSED=1$/m,
+        '8.10.2 ordinary worker, stock OAuth, relationship histories, unchanged policy and retry must all pass')
+      assert.doesNotMatch(output,/^NATIVE_SHARED_EMAIL_ACCEPTANCE_PASSED=1$/m,
+        'The ordinary worker fixture does not attest historical recovery')
+    }else assert.match(output, /^NATIVE_SHARED_EMAIL_ACCEPTANCE_PASSED=1$/m, 'Stock write, relationship histories, permissions and retry must all pass')
   } else {
     assert.match(output, /CLAWPILOT_NATIVE_EMAIL_GOLDEN=/, 'Actual native save/readback golden must execute')
     if (!options['golden-only']) assert.match(output, /REAL_SUITECRM_ACCEPTANCE_PASSED=/, 'No mocked or partial run counts as native acceptance')
@@ -362,7 +368,8 @@ try {
       'Runtime candidate changed during acceptance; do not certify mixed source')
   }
   const receipt = { version: 1, sourceVersion: VERSION, sourceZipSha256: ZIP_SHA, sourceHashes, fixtureHashes, candidateHashes, issuerFixtureHash, capabilityFixtureHash,
-    runtimeImage: appImage.id, databaseImage: dbImage.id, phpVersion: appImage.phpVersion, databaseVersion: dbVersion, databaseProfile: databaseProfile.version,
+    runtimeImage: appImage.id, databaseImage: dbImage.id, phpVersion: appImage.phpVersion, databaseVersion: dbVersion,
+    databaseProfile: databaseProfile.version, databaseReference: DATABASE,
     isolatedNetwork: !options['app-postgres'],nativeNetworkIsolated:true,hostPorts: options['app-postgres'] ? 1 : 0,
     postgresEndpoint: options['app-postgres'] ? 'ephemeral-loopback-only-default-docker-bridge' : null,
     combinedAppPostgres,requiredAuthorityScale: Boolean(options['require-authority-scale']),

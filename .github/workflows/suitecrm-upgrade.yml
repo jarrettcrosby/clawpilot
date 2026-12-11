@@ -71,7 +71,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker pull mariadb:${{ matrix.mariadb }}
+          database_image=$(node --input-type=module -e \
+            'import {nativeDatabaseFixtureProfile} from "./scripts/lib/native-runtime-fixture-profile.mjs"; console.log(nativeDatabaseFixtureProfile(process.argv[1]).image)' \
+            '${{ matrix.mariadb }}')
+          docker pull "$database_image"
           mkdir "$RUNNER_TEMP/suitecrm-shared-archive"
           curl --fail --location --retry 4 --output "$RUNNER_TEMP/suitecrm-shared-archive/SuiteCRM-8.10.2.zip" \
             https://github.com/SuiteCRM/SuiteCRM-Core/releases/download/v8.10.2/SuiteCRM-8.10.2.zip
