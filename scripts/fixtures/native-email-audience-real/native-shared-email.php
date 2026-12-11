@@ -18,6 +18,17 @@ function sharedFixturePolicy(mysqli $db,array $profile): string
     finally {$tx->rollback();}
 }
 
+function sharedFixtureWorkerPolicy(mysqli $db,array $profile): string
+{
+    $tx=ClawPilotNativeEmailTransaction::begin($db,$profile);
+    try {
+        // Independent unchanged-policy readback for the ordinary worker. The
+        // real publish method still performs its own locked policy attestation.
+        return ClawPilotNativeEmailAuthorityContract::digest([
+            $tx->policyFingerprint(),ClawPilotNativeEmailRuntime::attestSharedWorkerSource($db)]);
+    } finally {$tx->rollback();}
+}
+
 function sharedFixturePermit(mysqli $db,OpenSSLAsymmetricKey $key,array $scope,array $command): ClawPilotSharedBpoEmailCreatePermit
 {
     $epoch=(int)$db->query('SELECT UNIX_TIMESTAMP()')->fetch_row()[0];
@@ -52,7 +63,7 @@ function sharedFixtureExpectHold(callable $run,string $expected): void
     throw new RuntimeException('Exact observer did not hold: '.$expected);
 }
 
-function sharedFixtureWorker(mysqli $db,array $profile,User $admin,bool $templates,array $projection): void
+function sharedFixtureWorker(mysqli $db,array $profile,User $admin,bool $templates,array $projection,?User $historyReader=null): void
 {
     selectUser($admin);
     $client=native('OAuth2Clients');$client->name='Disposable shared stock worker fixture';
@@ -76,7 +87,7 @@ function sharedFixtureWorker(mysqli $db,array $profile,User $admin,bool $templat
         'pipelineId'=>'587c8746-ecf6-40ae-8c50-e456f99ad555','localId'=>create_guid(),
         'sourceRevision'=>hash('sha256','synthetic routine first revision'),'projection'=>$projection];
     $nativeId=$projection['suiteCrmId'];$idSql="'".quote($nativeId)."'";
-    $policy=sharedFixturePolicy($db,$profile);
+    $policy=sharedFixtureWorkerPolicy($db,$profile);
     $wrongWorkspace=$command;$wrongWorkspace['workspaceId']=create_guid();
     sharedFixtureExpectHold(static fn()=>$worker->publish($wrongWorkspace),'shared_worker_command_scope');
     putenv('CLAWPILOT_NATIVE_EMAIL_AUTHORITY_ENABLED=1');
@@ -105,6 +116,24 @@ function sharedFixtureWorker(mysqli $db,array $profile,User $admin,bool $templat
         'Missing-response create retry must return the same fingerprint without another Email');
     must(rows("SELECT to_addrs FROM emails_text WHERE email_id=$idSql")===[['to_addrs'=>$expectedTo]],
         'Stock save drops the redundant mailbox label without dropping or changing either recipient');
+    if($historyReader!==null){
+        selectUser(fresh('Users',(string)$historyReader->id));
+        try {
+            $email=fresh('Emails',$nativeId);
+            must($email->ACLAccess('view')&&(actualV8Record($nativeId)['data']['id']??null)===$nativeId
+                &&actualV8List($nativeId)===[$nativeId]&&actualUiList($nativeId)===[$nativeId],
+                'Stock non-admin can read the one ordinary worker Email');
+            must($email->parent_type==='Accounts'&&$email->parent_id===$projection['attributes']['parent_id'],
+                'Ordinary worker preserves the primary account');
+            foreach(['Accounts'=>$projection['accounts'],'Contacts'=>$projection['contacts']] as $module=>$ids)foreach($ids as $relatedId){
+                $related=fresh($module,$relatedId);
+                $history=$module==='Accounts'?sharedFixtureAccountHistory($related):linkedIds($related,'emails');
+                must($related->ACLAccess('view')&&$history===[$nativeId],
+                    'Both ordinary worker company and contact histories contain the same Email: '.$module);
+            }
+        } finally {selectUser($admin);}
+        fwrite(STDOUT,"PASS ordinary worker primary account, stock reader and both company/contact histories resolve the same Email\n");
+    }
     $update=$command;$update['sourceRevision']=hash('sha256','synthetic routine second revision');
     $update['projection']['attributes']['description']='Synthetic exact compare-and-swap update';
     unset($update['projection']['attributes']['to_addrs_names']);
@@ -125,7 +154,7 @@ function sharedFixtureWorker(mysqli $db,array $profile,User $admin,bool $templat
     catch(ClawPilotNativeEmailTransactionRefused $held){must(str_starts_with($held->holdCode,'shared_bpo_email_absence_'),'Duplicate alias hold expected');}
     must(rows("SELECT id FROM emails WHERE id=$idSql")===[['id'=>$nativeId]]
         &&rows("SELECT id_c FROM emails_cstm WHERE global_id_c='gi9800008'")===[['id_c'=>$nativeId]]
-        &&sharedFixturePolicy($db,$profile)===$policy,'Worker retries preserve one identity and unchanged policy');
+        &&sharedFixtureWorkerPolicy($db,$profile)===$policy,'Worker retries preserve one identity and unchanged policy');
     fwrite(STDOUT,"PASS stock worker authenticates original token, confines workspace, performs exact CAS, and does not duplicate on retry\n");
 }
 
@@ -243,6 +272,14 @@ function sharedFixtureRepairCli(mysqli $db,array $profile,User $admin,bool $temp
         'projectionFingerprint'=>ClawPilotNativeEmailAuthorityContract::digest($projection),
         'slotFingerprint'=>hash('sha256','isolated-cli-slot'),'nonce'=>hash('sha256','isolated-cli-nonce')];
     try {
+        // The live app worker has an explicitly reviewed 11.4.14 profile. The
+        // separate historical CLI keeps its original 11.4.13-only authority.
+        if(str_starts_with($origin['server_version'],'11.4.14-MariaDB')) {
+            sharedFixtureExpectHold(static fn()=>cp_shared_repair_read($db,$pins,$slot,$projection,'inspect',null),'unknown_database_profile');
+            must(rows("SELECT id_c FROM emails_cstm WHERE global_id_c='gi9800005'")===[],'Legacy CLI refusal must not create an Email');
+            fwrite(STDOUT,"PASS legacy repair CLI remains refused on MariaDB 11.4.14 with no synthetic Email written\n");
+            return;
+        }
         $inspect=cp_shared_repair_read($db,$pins,$slot,$projection,'inspect',null);
         must($inspect['state']==='absent'&&$inspect['journalReady']===true
             &&strlen($inspect['evidenceFingerprint'])===64&&str_ends_with($inspect['observedAt'],'Z'),'Actual CLI locked absence evidence');
@@ -265,7 +302,7 @@ function sharedFixtureRepairCli(mysqli $db,array $profile,User $admin,bool $temp
 
 (static function () use ($sugar_config): void {
 try {
-    $profile=['database'=>'suitecrm_native_test','profile'=>'suitecrm-8.10.1-mariadb-11.4.13-v1'];
+    $profile=['database'=>'suitecrm_native_test','profile'=>ClawPilotNativeEmailTransaction::SHARED_PROFILE];
     must(realpath('.')==='/app/public/legacy' && ($sugar_config['dbconfig']['db_name']??null)===$profile['database']
         && ($sugar_config['dbconfig']['db_host_name']??null)==='db','Fresh synthetic database only');
     $_REQUEST=[];
@@ -295,8 +332,6 @@ try {
     must($db->query(file_get_contents('/source/email-audience/shared-bpo-email-receipts.sql'))===true,'Fixture receipt schema required');
     $templates=rows("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='emails_email_templates'")!==[];
     $relatedBefore=[rows('SELECT * FROM accounts ORDER BY id'),rows('SELECT * FROM contacts ORDER BY id'),rows('SELECT * FROM accounts_contacts ORDER BY id')];
-    $policy=sharedFixturePolicy($db,$profile);
-    fwrite(STDOUT,"PASS stock login runtime and policy fingerprint admitted\n");
     $id=create_guid();$global='gi9800009';
     $command=ClawPilotNativeEmailProjection::validate(['suiteCrmId'=>$id,'attributes'=>[
         'global_id_c'=>$global,'name'=>'Synthetic one email shared in two histories','date_sent_received'=>'2026-11-09T13:00:00Z',
@@ -305,6 +340,22 @@ try {
         'from_addr_name'=>'Fixture Sender <sender@example.test>','to_addrs_names'=>'Recipient <recipient@example.test>',
     ],'accounts'=>array_values($accounts),'contacts'=>array_values($contacts),'contactAccounts'=>$bindings,
         'previousManaged'=>['accounts'=>[],'contacts'=>[]],'expectedBeforeFingerprint'=>null]);
+    if(trim((string)file_get_contents('/app/VERSION'))==='8.10.2'){
+        // 8.10.2 is admitted by the production ordinary OAuth worker, not by
+        // historical signed-recovery source pins. Do not broaden those pins.
+        $policy=sharedFixtureWorkerPolicy($db,$profile);
+        sharedFixtureWorker($db,$profile,$admin,$templates,$command,$reader);
+        sharedFixtureHttpWorker($db,$admin,$templates,$command);
+        must([rows('SELECT * FROM accounts ORDER BY id'),rows('SELECT * FROM contacts ORDER BY id'),rows('SELECT * FROM accounts_contacts ORDER BY id')]===$relatedBefore,
+            'Ordinary worker must not rewrite or reparent accounts and contacts');
+        must(sharedFixtureWorkerPolicy($db,$profile)===$policy,'Ordinary worker policy remains unchanged');
+        must(rows("SELECT id_c FROM emails_cstm WHERE global_id_c IN ('gi9800009','gi9800005')")===[],
+            '8.10.2 worker acceptance never executes historical recovery or the repair CLI');
+        fwrite(STDOUT,"NATIVE_SHARED_WORKER_ACCEPTANCE_PASSED=1\n");
+        return;
+    }
+    $policy=sharedFixturePolicy($db,$profile);
+    fwrite(STDOUT,"PASS stock login runtime and policy fingerprint admitted\n");
     $scope=['action'=>'create-missing','keyId'=>'stock-shared-email-fixture','workspaceId'=>'c6c49765-9bf6-4223-9261-7553499f5d92',
         'pipelineId'=>'587c8746-ecf6-40ae-8c50-e456f99ad555','lane'=>'historical','localId'=>create_guid(),'nativeId'=>$id,'globalId'=>$global,
         'projectionFingerprint'=>ClawPilotNativeEmailAuthorityContract::digest($command),'policyStateFingerprint'=>$policy];

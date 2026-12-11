@@ -5,6 +5,7 @@ set -eu
 # preserving ownership so the capability-dropped container never needs chown.
 cp -RP /source/suitecrm/. /app/
 cd /app
+test "$(cat /app/VERSION)" = "${CLAWPILOT_NATIVE_FIXTURE_SOURCE_VERSION:-8.10.1}"
 php -d memory_limit=384M bin/console suitecrm:app:install --no-interaction \
   -u fixture-admin -p Synthetic-native-admin-password-only \
   -U fixture -P Synthetic-native-db-password-only -H db -Z 3306 -N suitecrm_native_test \

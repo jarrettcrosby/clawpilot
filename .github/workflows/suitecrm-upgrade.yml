@@ -8,8 +8,12 @@ on:
       - 'scripts/rehearse-suitecrm-8-10-2.mjs'
       - 'scripts/test-suitecrm-native-acceptance.mjs'
       - 'scripts/lib/native-runtime-fixture-profile.mjs'
-      - 'scripts/fixtures/native-email-audience-real/bootstrap.sh'
-      - 'scripts/fixtures/native-email-audience-real/native-shared-email*.php'
+      - 'scripts/lib/disposable-postgres-docker.mjs'
+      - 'scripts/local-storage-guard.mjs'
+      - 'scripts/test-suitecrm-native-fixture-profiles.mjs'
+      - 'scripts/test-suitecrm-native-database-profile.php'
+      - 'scripts/test-suitecrm-shared-email-diagnostic.php'
+      - 'scripts/fixtures/native-email-audience-real/**'
       - 'scripts/fixtures/suitecrm-8-10-2-oauth-smoke.php'
       - 'scripts/fixtures/suitecrm-no-ssh-native-launch.sh'
       - '.github/workflows/suitecrm-upgrade.yml'
@@ -20,8 +24,12 @@ on:
       - 'scripts/rehearse-suitecrm-8-10-2.mjs'
       - 'scripts/test-suitecrm-native-acceptance.mjs'
       - 'scripts/lib/native-runtime-fixture-profile.mjs'
-      - 'scripts/fixtures/native-email-audience-real/bootstrap.sh'
-      - 'scripts/fixtures/native-email-audience-real/native-shared-email*.php'
+      - 'scripts/lib/disposable-postgres-docker.mjs'
+      - 'scripts/local-storage-guard.mjs'
+      - 'scripts/test-suitecrm-native-fixture-profiles.mjs'
+      - 'scripts/test-suitecrm-native-database-profile.php'
+      - 'scripts/test-suitecrm-shared-email-diagnostic.php'
+      - 'scripts/fixtures/native-email-audience-real/**'
       - 'scripts/fixtures/suitecrm-8-10-2-oauth-smoke.php'
       - 'scripts/fixtures/suitecrm-no-ssh-native-launch.sh'
       - '.github/workflows/suitecrm-upgrade.yml'
@@ -30,6 +38,60 @@ permissions:
   contents: read
 
 jobs:
+  suitecrm-shared-email-database-matrix:
+    if: github.event_name != 'pull_request' || github.base_ref != 'main' || github.head_ref != 'dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mariadb: ['11.4.13', '11.4.14']
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Check exact fixture selection without Docker or provider access
+        run: node scripts/test-suitecrm-native-fixture-profiles.mjs
+      - name: Build the pinned PHP 8.3.36 runtime on native Linux amd64
+        run: >-
+          docker build --platform linux/amd64
+          --tag clawpilot-suitecrm-native-acceptance:8.10.1-php83-8.3.36 services/suitecrm
+      - name: Verify database-profile admission and safe error diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          for fixture in scripts/test-suitecrm-native-database-profile.php scripts/test-suitecrm-shared-email-diagnostic.php; do
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --memory 128m --memory-swap 128m --cpus 1 --pids-limit 64 --tmpfs /tmp:rw,nosuid,size=8m \
+              --mount "type=bind,source=$PWD,target=/work,readonly" --workdir /work \
+              --entrypoint php clawpilot-suitecrm-native-acceptance:8.10.1-php83-8.3.36 "$fixture"
+          done
+      - name: Prepare the exact synthetic database and source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          database_image=$(node --input-type=module -e \
+            'import {nativeDatabaseFixtureProfile} from "./scripts/lib/native-runtime-fixture-profile.mjs"; console.log(nativeDatabaseFixtureProfile(process.argv[1]).image)' \
+            '${{ matrix.mariadb }}')
+          docker pull "$database_image"
+          mkdir "$RUNNER_TEMP/suitecrm-shared-archive"
+          curl --fail --location --retry 4 --output "$RUNNER_TEMP/suitecrm-shared-archive/SuiteCRM-8.10.2.zip" \
+            https://github.com/SuiteCRM/SuiteCRM-Core/releases/download/v8.10.2/SuiteCRM-8.10.2.zip
+      - name: Prove real stock OAuth publication and duplicate-safe retry on the selected MariaDB patch
+        run: >-
+          node scripts/test-suitecrm-native-acceptance.mjs
+          --source-zip="$RUNNER_TEMP/suitecrm-shared-archive/SuiteCRM-8.10.2.zip"
+          --source-version=8.10.2 --runtime-php=8.3.36
+          --runtime-mariadb=${{ matrix.mariadb }} --shared-email-only
+          --output="$RUNNER_TEMP/shared-email-mariadb-${{ matrix.mariadb }}.json"
+      - name: Preserve the synthetic runtime receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: suitecrm-shared-email-mariadb-${{ matrix.mariadb }}
+          path: ${{ runner.temp }}/shared-email-mariadb-${{ matrix.mariadb }}*.json
+          if-no-files-found: ignore
   suitecrm-packaged-upgrade:
     # The dev-to-main promotion gets the authoritative check on the main push.
     if: github.event_name != 'pull_request' || github.base_ref != 'main' || github.head_ref != 'dev'

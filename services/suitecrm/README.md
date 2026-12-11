@@ -31,6 +31,33 @@ Run `npm run test:suitecrm-email-search` from the repository root for isolated P
 
 New Gmail intake retains exact top-level From/To/CC/BCC evidence for native Email projection. Unavailable historical headers remain unavailable; flattened delivery recipients are not used to invent To/CC/BCC. Historical repair requires a separately reviewed exact-message header reread, not email resend or duplicate import.
 
+## Shared Email database compatibility
+
+The ordinary BPO shared-login worker uses the explicit
+`suitecrm-8.10.2-shared-mariadb-11.4-v1` transaction profile. Its reviewed database
+patches are **11.4.13 and 11.4.14**, not an unrestricted `11.4.x` range. Legacy
+enrollment, permission and historical repair profiles remain 11.4.13-only. All
+identity, relationship, policy, transaction and deadline checks remain active.
+
+Do not configure production MariaDB with a floating `mariadb:11.4` image. Pin the
+tested exact patch and image digest in Railway; recheck `SELECT VERSION()` and
+the deployment image digest before reopening CRM writers. A database patch
+change must pass the real shared Email/OAuth/retry matrix before release.
+
+On December 11, read-only investigation found 61 terminal BPO Email jobs after
+a November 28 MariaDB redeploy moved the floating tag to 11.4.14. The former
+11.4.13-only worker rejected that server before saving Email records. All 61
+payloads passed local validation; active native UUID/Global ID lookups found no
+copies and the six linked Contacts retained their expected Accounts. This is
+diagnostic evidence, not a recovery-completion claim.
+
+The shared route logs only `CLAWPILOT_SHARED_EMAIL_HELD=<categorical hold code>`;
+it never logs email content, credentials, SQL, exception messages or diagnostic
+payloads. The public error stays generic. Deploying a fix does not revive dead
+jobs: review exact identities and current rows before granting the same queued
+job one further attempt. Never delete/re-ingest messages or mix in a historical
+recovery batch to clear the failed counter.
+
 See the [SuiteCRM Railway runbook](../../docs/operations/suitecrm.md) for topology, variables, first install, Global ID backfill, upgrades, and rollback.
 
 SuiteCRM is licensed under AGPL-3.0 with additional notices. The image downloads the unmodified official release and verifies its published SHA-256 digest during the build.

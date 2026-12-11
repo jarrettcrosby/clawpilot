@@ -56,6 +56,14 @@ final class ClawPilotNativeEmailGroupRecordInsert
 
 final class ClawPilotNativeEmailTransaction
 {
+    // Ordinary shared-login publication has explicitly enumerated database
+    // patch compatibility. Historical/privileged callers keep their original
+    // exact profile; this is not permission to float to later 11.4 releases.
+    public const SHARED_PROFILE = 'suitecrm-8.10.2-shared-mariadb-11.4-v1';
+    private const DATABASE_PROFILES = [
+        'suitecrm-8.10.1-mariadb-11.4.13-v1' => ['11.4.13'],
+        self::SHARED_PROFILE => ['11.4.13', '11.4.14'],
+    ];
     // Whole-index locking reads, including deleted rows and both boundary gaps.
     // Never add LIMIT, a deleted filter, or an equality predicate here: empty
     // ranges/new principals/defaults/role grants must be fenced as well.
@@ -89,7 +97,8 @@ final class ClawPilotNativeEmailTransaction
     public static function begin(mysqli $db, array $profile): self
     {
         $keys = array_keys($profile); sort($keys, SORT_STRING);
-        if ($keys !== ['database','profile'] || ($profile['profile'] ?? '') !== 'suitecrm-8.10.1-mariadb-11.4.13-v1'
+        if ($keys !== ['database','profile'] || !is_string($profile['profile'] ?? null)
+            || !array_key_exists($profile['profile'], self::DATABASE_PROFILES)
             || !is_string($profile['database'] ?? null) || !preg_match('/^[a-zA-Z0-9_]{1,64}$/D', $profile['database'])) {
             throw new ClawPilotNativeEmailTransactionRefused('unknown_profile');
         }
@@ -97,7 +106,7 @@ final class ClawPilotNativeEmailTransaction
         try {
             $state = $fence->state();
             if ((int)$state['active'] !== 0 || (int)$state['autocommit'] !== 1) $fence->refuse('nested_or_manual_transaction');
-            if ($state['database_name'] !== $fence->database || !preg_match('/^11\.4\.13-MariaDB(?:-|$)/D', $state['server_version'])
+            if ($state['database_name'] !== $fence->database || !self::matchesDatabaseProfile($profile['profile'], $state['server_version'])
                 || !in_array($state['isolation_level'], self::ISOLATIONS, true)) $fence->refuse('unknown_database_profile');
             $fence->connectionId = (int)$state['connection_id'];
             $fence->original = $state;
@@ -131,6 +140,14 @@ final class ClawPilotNativeEmailTransaction
             if ($error instanceof ClawPilotNativeEmailTransactionRefused) throw $error;
             throw new ClawPilotNativeEmailTransactionRefused('database_operation_failed');
         }
+    }
+
+    private static function matchesDatabaseProfile(string $profile, string $serverVersion): bool
+    {
+        // Keep the stock vendor suffix boundary while matching the complete
+        // reviewed numeric patch. Prefix matches such as 11.4.140 are refused.
+        if (!preg_match('/\A(\d+\.\d+\.\d+)-MariaDB(?:-|\z)/D', $serverVersion, $match)) return false;
+        return in_array($match[1], self::DATABASE_PROFILES[$profile] ?? [], true);
     }
 
     /** Captured only after the whole reviewed policy set is locked; no raw data. */

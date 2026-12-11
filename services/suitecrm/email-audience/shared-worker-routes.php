@@ -50,10 +50,17 @@ $app->post('/clawpilot-email-shared', function ($request, $response) {
         }
         $GLOBALS['current_user']=$user;$_REQUEST=[];
         $worker=new ClawPilotSharedBpoEmailWorker($manager->database,
-            ['profile'=>'suitecrm-8.10.1-mariadb-11.4.13-v1','database'=>$database],$caller,$client,$token,$templates==='1',(string)$subject);
+            ['profile'=>ClawPilotNativeEmailTransaction::SHARED_PROFILE,'database'=>$database],$caller,$client,$token,$templates==='1',(string)$subject);
         return $response->withJson($worker->publish($command));
     } catch(Throwable $error) {
-        // Native content, request shape details and credentials never go to logs or HTTP errors.
+        // Operator-only category, never exception text, diagnostics, SQL,
+        // content, request fields, identities or credentials. The HTTP response
+        // remains opaque; a database compatibility hold must be diagnosable.
+        $holdCode=($error instanceof ClawPilotNativeEmailTransactionRefused
+            ||$error instanceof ClawPilotNativeEmailProjectionRefused)
+            &&preg_match('/^[a-z0-9_]{1,100}$/D',$error->holdCode)===1
+            ?$error->holdCode:'unexpected_native_failure';
+        error_log('CLAWPILOT_SHARED_EMAIL_HELD='.$holdCode);
         return $response->withJson(['ok'=>false,'code'=>'SUITECRM_EMAIL_PROJECTION_HELD'],409);
     } finally {
         $_REQUEST=$previousRequest;
