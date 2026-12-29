@@ -380,6 +380,8 @@ The pipeline and CRM surfaces expose the workbook through its ClawPilot short li
 3. A successful SuiteCRM batch queues a `project_crm_workbook` Google outbox operation.
 4. The Google worker regenerates the protected workbook projections and records a reconciliation run.
 
+The shared BPO email worker keeps the original subject and body in ClawPilot. SuiteCRM's stock Email columns use `utf8mb3`, so the worker represents supplementary Unicode characters in the outbound subject and plain text as code points (for example, 😊 becomes `[U+1F60A]`). It applies byte limits after rendering and never truncates a message to fit. The native record must still match the rendered text, identity and relationships. Deploying the worker does not replay exhausted jobs.
+
 The gateway emits `crm.record.staged` activity only when the outbox accepts a new idempotency key. Idempotent hierarchy or profile reads may refresh local projections and short links, but they do not create duplicate queue history when no SuiteCRM work was added.
 
 CRM list reads treat a conflicting-but-recoverable profile identity reconciliation as deferred ancillary work: the authorized tenant-scoped list still loads and the server records the reconciliation error for repair. Pipeline membership, active-user, and other authorization failures are not recoverable and continue to fail closed.
