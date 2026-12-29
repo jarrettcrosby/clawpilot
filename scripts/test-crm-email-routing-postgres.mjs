@@ -10,7 +10,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { decodeHtmlEntities } from '../app_src/lib/htmlEntities.mjs'
-import { globalIdFragment } from '../app_src/lib/globalIds.mjs'
+import { globalIdFragment, globalIdPattern } from '../app_src/lib/globalIds.mjs'
 import {
   disposablePostgresDockerArgs,
   disposablePostgresDockerCleanupArgs,
@@ -879,6 +879,104 @@ async function run(pool) {
     await assert.rejects(query('UPDATE crm_contacts SET organization_id=$2 WHERE id=$1', [reviewedContact, CUSTOMER_BUSINESS]),
       error => error.code === '55000')
     assert.equal((await query('SELECT organization_id FROM crm_contacts WHERE id=$1', [reviewedContact])).rows[0].organization_id, reviewedCompany)
+  })
+
+  await check('late contact: signed-in review finds verified default intake, enriches once and never replays the mailbox', async () => {
+    const address = 'late-vendor@example.test', ap = 'late-ap@example.test'
+    const ids = ['cf01','cf02','cf03']
+    const control = await process(ids[0], { from: address, to: `business-contact@customer.example.test, ${ap}`, threadId: 'ff01' })
+    assert.equal(control.interactions, 1)
+    const original = (await linksFor(ids[0]))[0].interaction_id
+    assert.equal((await process(ids[1], { from: address, to: ALIAS, threadId: 'ff02' })).unmatched, true)
+    assert.equal((await process(ids[2], { from: ALIAS, to: address, labels: ['SENT'], threadId: 'ff02' })).unmatched, true)
+    const origin = 'https://app.example.test', workspace = id(12)
+    const deps = {
+      'next/server': { NextResponse: { json: (body, init) => ({ body, ...init }) } },
+      '@/lib/browserSameOrigin': { isBrowserSameOriginRequest: ({ headers }) => headers.get('origin') === origin },
+      '@/lib/crm/emailIngestion': ingestion,
+      '@/lib/crm/participantEligibility': loadModule('app_src/lib/crm/participantEligibility.ts'),
+      '@/lib/crm/caseyGmailReview': loadModule('app_src/lib/crm/caseyGmailReview.ts', { '@/lib/crm/emailIdentity': emailIdentity }),
+      '@/lib/persistence/postgres': { query }, '@/lib/persistence/crmEmailIdentity': persistence,
+      '@/lib/globalIds.mjs': { globalIdPattern }, '@/lib/persistence/config': { isPostgresStorageEnabled: () => true },
+      '@/lib/publicUrl': { appPublicUrl: () => origin },
+      '@/lib/requestUser': { requestSession: async () => ({ authenticatedUser: OWNER, effectiveUser: OWNER, activeWorkspaceOrganizationId: workspace }),
+        requireRequestUser: async () => ({ email: OWNER, organizationId: workspace }) },
+      '@/lib/tenancy': { resolvePipelineSpaceAccess: async () => ({ id: BUSINESS, ownerEmail: OWNER, workspaceOrganizationId: workspace }) },
+    }
+    const candidate = loadModule('app_src/app/api/crm/email-review-candidates/route.ts', deps)
+    const recovery = loadModule('app_src/app/api/crm/email-recovery/route.ts', deps)
+    const base = { pipelineId: BUSINESS, connectionId: CONNECTION }
+    const search = async (params = { participantEmail: address }) => {
+      const res = await candidate.GET({ headers: new Headers({ origin }),
+        nextUrl: new URL(origin + '/api/crm/email-review-candidates?' + new URLSearchParams({ ...base, ...params })) })
+      assert.equal(res.status, 200, res.body.error)
+      return res.body.messages
+    }
+    const command = async (body, status = 200) => {
+      const res = await recovery.POST({ nextUrl: new URL(origin + '/api/crm/email-recovery'),
+        headers: new Headers({ origin, 'content-type': 'application/json' }), body: new Response(JSON.stringify(body)).body })
+      assert.equal(res.status, status, res.body.error)
+      return res.body.recovery
+    }
+    const calls = providerCalls.length
+    assert.deepEqual(await search(), [])
+    await insertRecord('crm_contacts', id(801), BUSINESS, 'gc8100001', address, CUSTOMER_BUSINESS)
+    await insertRecord('crm_contacts', id(802), BUSINESS, 'gc8100002', ap, CUSTOMER_BUSINESS)
+    assert.deepEqual(await search({ messageIds: ids.join(',') }), [], 'Default listing cannot expose other workspaces')
+    const messages = await search()
+    assert.equal(providerCalls.length, calls)
+    assert.deepEqual(messages.map(m => m.messageId), ids)
+    assert.ok(messages.every(m => !m.legacy && !m.admissionScope))
+    assert.deepEqual(messages.map(m => m.participantContacts.map(c => c.reference).sort()),
+      [['gc2345678','gc8100001','gc8100002'],['gc8100001'],['gc8100001']])
+    const selection = { ...base, participantEmail: address, decisionKind: 'late-contact', messageIds: ids,
+      reviewedAssociations: messages.map(m => ({ messageId: m.messageId, threadId: m.threadId,
+        primaryOrganizationReference: 'ga2345678', contactReferences: m.participantContacts.map(c => c.reference) })) }
+    const before = await recoveryCounts()
+    const preview = await command(selection)
+    const apply = { ...selection, apply: true, expectedDigest: preview.digest }
+    assert.deepEqual(await recoveryCounts(), before)
+    assert.deepEqual(await search({ participantEmail: ALIAS }), [], 'A connected alias is never a customer')
+    const originalCache = (await query('SELECT raw_metadata FROM crm_inbound_messages WHERE external_message_id=$1', [ids[1]])).rows[0]
+    for (const changed of [{ identityStatus: 'unknown' }, { labelIds: ['TRASH'] }, { intakeProvenance: {} },
+      { archiveIntake: true }, { legacyAdoption: {} }, { reviewedIntakeScope: 'separately-reviewed' }]) {
+      await query('UPDATE crm_inbound_messages SET raw_metadata=$1::jsonb WHERE external_message_id=$2',
+        [JSON.stringify({ ...originalCache.raw_metadata, ...changed }), ids[1]])
+      assert.deepEqual(await search({ participantEmail: address, messageIds: ids[1] }), [])
+    }
+    await query('UPDATE crm_inbound_messages SET raw_metadata=$1::jsonb WHERE external_message_id=$2',
+      [JSON.stringify(originalCache.raw_metadata), ids[1]])
+    await query('UPDATE pipeline_spaces SET is_default=false WHERE id=$1', [PRIMARY])
+    assert.deepEqual(await search(), [], 'Ownership alone cannot make a different workspace an intake')
+    await command(apply, 409)
+    await query('UPDATE pipeline_spaces SET is_default=true WHERE id=$1', [PRIMARY])
+    await command({ ...selection, reviewedAssociations: selection.reviewedAssociations.map((item, index) =>
+      index ? item : { ...item, contactReferences: ['gc8100001'] }) }, 409)
+    await query("UPDATE app_user_organization_memberships SET status='disabled' WHERE user_email=$1 AND organization_id=$2", [OWNER, id(11)])
+    assert.deepEqual(await search(), [])
+    await command(apply, 409)
+    await query("UPDATE app_user_organization_memberships SET status='active' WHERE user_email=$1 AND organization_id=$2", [OWNER, id(11)])
+    await insertRecord('crm_contacts', id(803), PRIMARY, 'gc8100003', address, CUSTOMER_PRIMARY)
+    assert.deepEqual(await search(), [], 'Ambiguous across active pipelines')
+    await command(apply, 409)
+    await query('DELETE FROM crm_contacts WHERE id=$1', [id(803)])
+    assert.deepEqual(await recoveryCounts(), before)
+    const result = await command(apply)
+    assert.equal(result.interactions, 2)
+    const saved = (await query(`SELECT i.id,i.direction,i.contact_id,i.occurred_at=m.received_at AS original_time,
+      m.pipeline_id AS intake, i.pipeline_id AS target FROM crm_interactions i
+      JOIN crm_inbound_messages m ON m.canonical_source_id=i.canonical_source_id AND m.interaction_id=i.id
+      WHERE i.provider_message_id=ANY($1) ORDER BY i.provider_message_id`, [ids])).rows
+    assert.equal(saved[0].id, original)
+    assert.equal(saved[0].contact_id, CONTACT_BUSINESS)
+    assert.deepEqual((await query(`SELECT contact_id FROM crm_interaction_contacts
+      WHERE interaction_id=$1 ORDER BY contact_id`, [original])).rows.map(row => row.contact_id), [CONTACT_BUSINESS, id(801), id(802)])
+    assert.deepEqual(saved.map(row => row.direction), ['inbound','inbound','outbound'])
+    assert.ok(saved.every(row => row.original_time && row.intake === PRIMARY && row.target === BUSINESS))
+    assert.deepEqual((await linksFor(ids[0])).map(row => row.reference_code), ['ga2345678','gc2345678','gc8100001','gc8100002'])
+    const after = await recoveryCounts(), replay = await command(apply)
+    assert.equal(replay.interactions + replay.links, 0)
+    assert.deepEqual(await recoveryCounts(), after)
   })
 
   const beforeIdentityCrm = await count('crm_interactions')
