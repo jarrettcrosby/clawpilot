@@ -1005,6 +1005,7 @@ try {
       'next/server': { NextResponse: { json: (body, init) => Response.json(body, init) } },
       '@/lib/crm/caseyGmailReview': { CASEY_FIRST_SEEN_SCOPE: 'casey-reviewed-two-first-seen-v1' },
       '@/lib/crm/emailIngestion': { readCaseyFirstSeenGmailCandidates: () => { throw new Error('Only retained candidates are exercised here') } },
+      '@/lib/crm/participantEligibility': fixtureContext.fixture.loadModule('app_src/lib/crm/participantEligibility.ts'),
       '@/lib/browserSameOrigin': browserSameOrigin,
       '@/lib/persistence/config': { isPostgresStorageEnabled: () => true },
       '@/lib/persistence/postgres': { query },

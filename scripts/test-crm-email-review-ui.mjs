@@ -30,6 +30,20 @@ check('actual React/MUI fields show both contact/company identities, exact parti
   assert.ok(html.includes('airspace@example.test') && html.includes('globus@example.test'))
   assert.ok(!html.includes('Quoted Person')); assert.ok(html.includes('&lt;script&gt;')); assert.ok(!html.includes('<script>Untrusted'))
 })
+check('checking a late message suggests only exact same-company contacts, preserving an existing participant', () => {
+  const newContact = { ...contacts[1], id: 'new', reference: 'gc4567890', email: 'new@example.test' }
+  const message = { ...candidate, participantEmails: ['operator@example.test', contacts[1].email, newContact.email],
+    participantContactIds: ['contact-b','new','reply-only'], participantContacts: [contacts[1], newContact, contacts[2]] }
+  const selected = api.initialEmailSelection(message, ' NEW@example.test ')
+  assert.deepEqual(plain(selected), { contactIds: ['contact-b','new'], primaryOrganizationReference: 'ga2345678' })
+  const command = api.emailReviewCommand({ ...base, decisionKind: 'late-contact', participantEmail: newContact.email,
+    candidates: [message], selections: { abcdef: selected } })
+  assert.deepEqual(plain(command.reviewedAssociations[0].contactReferences), ['gc2345678','gc4567890'])
+  for (const empty of [api.initialEmailSelection(message), api.initialEmailSelection(candidate, contacts[1].email),
+    api.initialEmailSelection(message, 'quoted@example.test'), api.initialEmailSelection({ ...message, legacy: true }, newContact.email)]) {
+    assert.deepEqual(plain(empty), { contactIds: [], primaryOrganizationReference: '' })
+  }
+})
 check('command is one reviewed Email with both Contacts and chosen primary, without body or token claims', () => {
   const command = plain(api.emailReviewCommand(base))
   assert.deepEqual(command.messageIds, ['abcdef'])

@@ -5,6 +5,10 @@ import { createRequire } from 'node:module'
 import vm from 'node:vm'
 const ts = createRequire(new URL('../app_src/package.json', import.meta.url))('typescript')
 const source = readFileSync('app_src/app/api/crm/email-review-candidates/route.ts', 'utf8')
+const eligibility = {}
+vm.runInNewContext(ts.transpileModule(readFileSync('app_src/lib/crm/participantEligibility.ts', 'utf8'),
+  { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText,
+{ exports: eligibility, process: { env: { CLAWPILOT_ARCHIVE_EMAIL: 'archive@example.test' } } })
 const pipelineId = '00000000-0000-4000-8000-000000000002'
 const workspaceId = '00000000-0000-4000-8000-000000000001'
 const mailboxId = '00000000-0000-4000-8000-000000000003'
@@ -16,6 +20,7 @@ function harness(options = {}) {
   const queries = [], firstSeenCalls = []
   const module = { exports: {} }
   const mocks = {
+    '@/lib/crm/participantEligibility': eligibility,
     'next/server': { NextResponse: { json: (body, init) => ({ body, ...init }) } },
     '@/lib/browserSameOrigin': { isBrowserSameOriginRequest: ({ headers }) => options.sameOrigin !== false
       && headers.get('origin') === 'https://app.example.invalid' },
@@ -58,7 +63,7 @@ await check('maintenance returns retryable 503 before querying cached candidates
   assert.deepEqual(h.firstSeenCalls, [])
 })
 await check('owner-only bounded candidate metadata uses actual headers, verified mailbox and active source membership', async () => {
-  const h = harness(), response = await h.request({ participantEmail: 'actual@example.test', messageIds: '19abcdef01234567' })
+  const h = harness(), response = await h.request({ messageIds: '19abcdef01234567' })
   assert.equal(response.status, 200); assert.equal(response.headers['Cache-Control'], 'private, no-store, max-age=0')
   const { sql, values } = h.queries[1]
   for (const fragment of ['message.owner_email=$1', 'source_pipeline.owner_email=message.owner_email', 'NOT source_pipeline.reference_access_disabled',
@@ -67,10 +72,29 @@ await check('owner-only bounded candidate metadata uses actual headers, verified
     'company.pipeline_id=contact.pipeline_id', "company.source_payload->>'archived'", 'LIMIT 100']) assert.ok(sql.includes(fragment), fragment)
   assert.doesNotMatch(sql, /\bbody_text\b|\bsnippet\b|\brecipient_emails\b|Reply-To/)
   assert.equal(values[0], owner); assert.equal(values[2], workspaceId); assert.equal(values[3], mailboxId)
-  assert.equal(values[4], 'actual@example.test'); assert.deepEqual(Array.from(values[5]), ['19abcdef01234567'])
+  assert.equal(values[4], ''); assert.deepEqual(Array.from(values[5]), ['19abcdef01234567'])
   assert.equal(response.body.messages.length, 1)
   assert.deepEqual(Object.keys(response.body.messages[0]).sort(), ['legacy','messageId','participantContactIds','participantContacts','participantEmails','receivedAt','subject','threadId'].sort())
   assert.deepEqual(JSON.parse(JSON.stringify(response.body.messages[0].participantContacts)), [contactChoice])
+})
+await check('only an exact new-contact lookup follows verified intake, without broadening the legacy listing', async () => {
+  const h = harness(), response = await h.request({ participantEmail: ' ACTUAL@example.test ', messageIds: '19abcdef01234567' })
+  assert.equal(response.status, 200)
+  const { sql, values } = h.queries[1]
+  assert.equal(values[4], 'actual@example.test')
+  assert.deepEqual(Array.from(values[5]), ['19abcdef01234567'])
+  assert.equal(values[6], 'selected-mailbox')
+  assert.equal(values[7], 'archive@example.test')
+  assert.ok(sql.includes(eligibility.lateContactGmailAdmissionSql()))
+  assert.ok(sql.includes('contact.id=ANY(candidate.allowed_contact_ids)'))
+  assert.ok(sql.includes('(false) AS legacy'))
+  assert.doesNotMatch(sql, /message.external_thread_id=\$8|\bbody_text\b|\bsnippet\b|\brecipient_emails\b|Reply-To/)
+  assert.equal(response.body.messages[0].legacy, false)
+  for (const participantEmail of ['', '   ']) {
+    const bad = harness()
+    assert.equal((await bad.request({ participantEmail })).status, 400)
+    assert.deepEqual(bad.queries, [])
+  }
 })
 await check('contact options expose only bounded exact participant and company labels', async () => {
   const rows = [{ message_id: '19abcdef01234567', thread_id: '19abcdef01234560', received_at: '2026-10-27T10:00:00Z',
