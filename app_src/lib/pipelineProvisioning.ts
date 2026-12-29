@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { workbookStagePlan } from '@/lib/pipeline/workbookStages.mjs'
 import {
   GoogleWorkspaceRequestError,
   resolveGoogleWorkspaceProvisioningBinding,
@@ -213,11 +214,6 @@ const WORKBOOK_COLUMN_WIDTHS: Record<(typeof EXPECTED_TABS)[number], number[]> =
 
 const FILTERED_TABLE_TABS = ['Organizations', 'Contacts', 'Opportunities', 'Interactions'] as const
 const DASHBOARD_HELPER_COLUMN_INDEX = 15
-const DASHBOARD_STAGE_HELPER_COLUMN_INDEX = 18
-const DASHBOARD_INTERACTION_HELPER_COLUMN_INDEX = 28
-const DASHBOARD_FORECAST_STAGE_HELPER_COLUMN_INDEX = 37
-const DASHBOARD_FORECAST_VALUE_HELPER_COLUMN_INDEX = 45
-const DASHBOARD_HELPER_END_COLUMN_INDEX = 48
 const DASHBOARD_LAST_VISIBLE_COLUMN_INDEX = 13
 const CANONICAL_DROPDOWN_KEYS = ['owner', 'product', 'stage', 'priority', 'status', 'source', 'loss_reason'] as const
 
@@ -981,7 +977,9 @@ async function legacyDashboardHasUnmanagedHeader(request: SheetsJsonRequest, she
   return (result.values || []).some((row) => row.some((value) => String(value ?? '').trim() !== ''))
 }
 
-function dashboardChartRequests(sheetId: number) {
+function dashboardChartRequests(sheetId: number, plan = workbookStagePlan(OPPORTUNITY_STAGE_PALETTE.map(stage => stage.name))) {
+  const { stageColumn: DASHBOARD_STAGE_HELPER_COLUMN_INDEX, interactionColumn: DASHBOARD_INTERACTION_HELPER_COLUMN_INDEX,
+    forecastColumn: DASHBOARD_FORECAST_STAGE_HELPER_COLUMN_INDEX, valueColumn: DASHBOARD_FORECAST_VALUE_HELPER_COLUMN_INDEX } = plan
   const chartShell = (input: {
     title: string
     chartType: 'BAR' | 'COLUMN'
@@ -1084,8 +1082,9 @@ function dashboardChartRequests(sheetId: number) {
   })
 
   const interactionSeriesColors = ['#5C6BC0', '#356BB3', '#7CB342', '#008C95', '#8E55A6', '#C29415', '#C75B39', '#78909C']
-  const opportunityStageColors = OPPORTUNITY_STAGE_PALETTE.map((stage) => stage.chart)
-  const forecastStageColors = ['Closed', 'Closed Delayed', 'Proposal', 'Demo', 'Needs Analysis', 'Qualified Lead', 'Identified Lead']
+  const opportunityStageColors = plan.stages
+    .map((name: string) => OPPORTUNITY_STAGE_PALETTE.find((stage) => stage.name === name)?.chart || DASHBOARD_MATERIAL.primary)
+  const forecastStageColors = plan.stages
     .map((name) => OPPORTUNITY_STAGE_PALETTE.find((stage) => stage.name === name)?.chart || DASHBOARD_MATERIAL.primary)
 
   return [
@@ -1098,7 +1097,7 @@ function dashboardChartRequests(sheetId: number) {
       seriesColumnIndex: DASHBOARD_STAGE_HELPER_COLUMN_INDEX + 1,
       seriesColors: opportunityStageColors,
       startRowIndex: 3,
-      endRowIndex: 13,
+      endRowIndex: 4 + plan.stages.length,
       anchorRowIndex: 9,
       anchorColumnIndex: 1,
     }),
@@ -1147,7 +1146,9 @@ function dashboardChartRequests(sheetId: number) {
   ]
 }
 
-function dashboardValueWrites() {
+function dashboardValueWrites(plan = workbookStagePlan(OPPORTUNITY_STAGE_PALETTE.map(stage => stage.name))) {
+  const { stageColumn: DASHBOARD_STAGE_HELPER_COLUMN_INDEX, interactionColumn: DASHBOARD_INTERACTION_HELPER_COLUMN_INDEX,
+    forecastColumn: DASHBOARD_FORECAST_STAGE_HELPER_COLUMN_INDEX, valueColumn: DASHBOARD_FORECAST_VALUE_HELPER_COLUMN_INDEX } = plan
   const interactionTypes = [
     { label: 'Direct Mail', aliases: ['direct mail', 'directmail'] },
     { label: 'LinkedIn', aliases: ['linkedin', 'linked in'] },
@@ -1159,8 +1160,8 @@ function dashboardValueWrites() {
     { label: 'Other', aliases: [] },
   ]
   const normalizedInteractionTypeRange = 'ARRAYFORMULA(LOWER(REGEXREPLACE(TRIM(Interactions!$C$5:$C),"[\\s_-]+"," ")))'
-  const opportunityStages = OPPORTUNITY_STAGE_PALETTE.map((stage) => stage.name)
-  const forecastStages = ['Closed', 'Closed Delayed', 'Proposal', 'Demo', 'Needs Analysis', 'Qualified Lead', 'Identified Lead']
+  const opportunityStages = plan.stages
+  const forecastStages = plan.stages
   const interactionMonthColumn = columnName(DASHBOARD_INTERACTION_HELPER_COLUMN_INDEX)
   const interactionTrackerRows = [-2, -1, 0].map((monthOffset, rowIndex) => {
     const dateFormula = monthOffset === 0 ? '=TODAY()' : `=EOMONTH(TODAY(),${monthOffset})`
@@ -1184,9 +1185,9 @@ function dashboardValueWrites() {
     const sheetRow = 5 + rowIndex
     return [
       `=EOMONTH(TODAY(),${rowIndex})`,
-      ...forecastStages.map((_, stageIndex) => {
+      ...forecastStages.map((_: string, stageIndex: number) => {
         const stageColumn = columnName(DASHBOARD_FORECAST_STAGE_HELPER_COLUMN_INDEX + 1 + stageIndex)
-        return `=SUMIFS(Opportunities!$J$5:$J,Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,${stageColumn}$4,Opportunities!$L$5:$L,">="&EOMONTH($${forecastMonthColumn}${sheetRow},-1)+1,Opportunities!$L$5:$L,"<="&$${forecastMonthColumn}${sheetRow})`
+        return `=SUMIFS(Opportunities!$J$5:$J,Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,${stageColumn}$4,Opportunities!$L$5:$L,">="&EOMONTH($${forecastMonthColumn}${sheetRow},-1)+1,Opportunities!$L$5:$L,"<="&$${forecastMonthColumn}${sheetRow},Opportunities!$F$5:$F,"<>Won",Opportunities!$F$5:$F,"<>Lost",Opportunities!$F$5:$F,"<>Closed",Opportunities!$F$5:$F,"<>Abandoned")`
       }),
     ]
   })
@@ -1217,27 +1218,32 @@ function dashboardValueWrites() {
       majorDimension: 'ROWS' as const,
       values: [
         ['Stage', ...opportunityStages],
-        ...opportunityStages.map((stage, rowIndex) => [
-          stage,
-          ...opportunityStages.map((_, seriesIndex) => {
-            const seriesColumn = columnName(DASHBOARD_STAGE_HELPER_COLUMN_INDEX + 1 + seriesIndex)
-            return `=IF($S${5 + rowIndex}=${seriesColumn}$4,COUNTIFS(Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,$S${5 + rowIndex}),NA())`
-          }),
-        ]),
+        ...opportunityStages.map((stage: string, rowIndex: number) => {
+          const row = 5 + rowIndex
+          const stageCount = `COUNTIFS(Opportunities!$C$5:$C,"<>",Opportunities!$G$5:$G,$S${row})`
+          const count = stageCount
+          return [
+            stage,
+            ...opportunityStages.map((_: string, seriesIndex: number) => {
+              const seriesColumn = columnName(DASHBOARD_STAGE_HELPER_COLUMN_INDEX + 1 + seriesIndex)
+              return `=IF($S${row}=${seriesColumn}$4,${count},NA())`
+            }),
+          ]
+        }),
       ],
     },
     {
-      range: "'Dashboard'!AC4",
+      range: `'Dashboard'!${interactionMonthColumn}4`,
       majorDimension: 'ROWS' as const,
       values: [['Month ending', ...interactionTypes.map((type) => type.label)], ...interactionTrackerRows],
     },
     {
-      range: "'Dashboard'!AL4",
+      range: `'Dashboard'!${forecastMonthColumn}4`,
       majorDimension: 'ROWS' as const,
       values: [['Month ending', ...forecastStages], ...forecastStageRows],
     },
     {
-      range: "'Dashboard'!AT4",
+      range: `'Dashboard'!${forecastValueMonthColumn}4`,
       majorDimension: 'ROWS' as const,
       values: [['Month ending', 'Potential', 'Probable'], ...forecastValueRows],
     },
@@ -1435,7 +1441,9 @@ function opportunityValidationRequests(sheetId: number, rowCount: number) {
   ]
 }
 
-function dashboardLayoutRequests(sheetId: number) {
+function dashboardLayoutRequests(sheetId: number, plan = workbookStagePlan(OPPORTUNITY_STAGE_PALETTE.map(stage => stage.name))) {
+  const { interactionColumn: DASHBOARD_INTERACTION_HELPER_COLUMN_INDEX, forecastColumn: DASHBOARD_FORECAST_STAGE_HELPER_COLUMN_INDEX,
+    valueColumn: DASHBOARD_FORECAST_VALUE_HELPER_COLUMN_INDEX, endColumn: DASHBOARD_HELPER_END_COLUMN_INDEX } = plan
   const requests: unknown[] = []
   const cards = [
     { startColumnIndex: 1, endColumnIndex: 7, color: DASHBOARD_MATERIAL.primary },
@@ -1619,7 +1627,7 @@ function dashboardLayoutRequests(sheetId: number) {
       startRowIndex: 4,
       endRowIndex: 10,
       startColumnIndex: DASHBOARD_FORECAST_STAGE_HELPER_COLUMN_INDEX + 1,
-      endColumnIndex: DASHBOARD_FORECAST_STAGE_HELPER_COLUMN_INDEX + 8,
+      endColumnIndex: DASHBOARD_FORECAST_STAGE_HELPER_COLUMN_INDEX + 1 + plan.stages.length,
       type: 'CURRENCY',
       pattern: '$#,##0',
     }),
@@ -1690,7 +1698,7 @@ function dashboardLayoutRequests(sheetId: number) {
         fields: 'pixelSize',
       },
     },
-    ...dashboardChartRequests(sheetId),
+    ...dashboardChartRequests(sheetId, plan),
   )
   return requests
 }
@@ -1784,6 +1792,14 @@ export async function configurePipelineTabsWithRequest(
     `/v4/spreadsheets/${sheetId}/values/${encodeURIComponent("'Dropdowns'!B4:ZZ2000")}?majorDimension=ROWS`,
   )
   const configuredDropdownRows = canonicalConfiguredDropdownRows(currentDropdownResult.values || [])
+  const currentStageResult = await request<{ values?: unknown[][] }>(
+    `/v4/spreadsheets/${sheetId}/values/${encodeURIComponent("'Opportunities'!G5:G20000")}?majorDimension=ROWS`,
+  )
+  const dashboardPlan = workbookStagePlan(
+    catalogFromDropdownRows(configuredDropdownRows).stage || [],
+    (currentStageResult.values || []).map(row => row[0]),
+  )
+  const DASHBOARD_HELPER_END_COLUMN_INDEX = dashboardPlan.endColumn
 
   const gridExpansionRequests = (metadata.sheets || []).flatMap((sheet) => {
     const id = sheet.properties?.sheetId
@@ -1792,7 +1808,7 @@ export async function configurePipelineTabsWithRequest(
     const tableStartColumnIndex = title === 'Start Here' ? 2 : 1
     const projectedDataRows = Math.max(0, Math.trunc(dataRowCounts[title as keyof PipelineWorkbookDataRowCounts] || 0))
     const minimumRows = title === 'Dashboard'
-      ? 44
+      ? Math.max(44, dashboardPlan.stages.length + 4)
       : title === 'Start Here'
         ? 30
         : title === 'Calculations'
@@ -1887,7 +1903,7 @@ export async function configurePipelineTabsWithRequest(
           })
         }
         return writes
-      }).concat(dashboardValueWrites()),
+      }).concat(dashboardValueWrites(dashboardPlan)),
     },
     idempotent: true,
   })
@@ -2175,7 +2191,7 @@ export async function configurePipelineTabsWithRequest(
       formattingRequests.push(
         setRangeNumberFormat({ sheetId: sheetIdValue, startRowIndex: 10, endRowIndex: 11, startColumnIndex: 16, endColumnIndex: 17, type: 'PERCENT', pattern: '0.0%' }),
         setRangeNumberFormat({ sheetId: sheetIdValue, startRowIndex: 11, endRowIndex: 14, startColumnIndex: 16, endColumnIndex: 17, type: 'CURRENCY', pattern: '$#,##0.00' }),
-        ...dashboardLayoutRequests(sheetIdValue),
+        ...dashboardLayoutRequests(sheetIdValue, dashboardPlan),
       )
     }
 

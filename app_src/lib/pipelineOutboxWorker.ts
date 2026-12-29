@@ -11,6 +11,7 @@ import { syncPipelineOwnerProfileToCrm } from '@/lib/persistence/crm'
 import {
   applyPipelineWorkbookBranding,
   applyPipelineWorkbookBrandingWithRequest,
+  configurePipelineTabs,
   provisionPipelineGoogleResources,
   reconcilePipelineGooglePermissions,
   replaceManagedPipelineDropdowns,
@@ -233,6 +234,8 @@ async function executeOutboxItem(
         sheetId: context.sheetId,
         catalog,
       })
+      // Workflow changes affect chart series as well as dropdown validation.
+      await configurePipelineTabs(managedRuntime, context.sheetId)
       return
     }
     const { pushDropdownsToSheet } = await import('@/lib/pipelineDropdownSync')
@@ -241,6 +244,8 @@ async function executeOutboxItem(
       sheetId: context.sheetId,
       legacyOwnerFallback: context.legacyOwnerFallback,
     })
+    const { configureLegacyPipelineTabs } = await import('@/lib/pipelineLegacyWorkbook')
+    await configureLegacyPipelineTabs(context.sheetId)
     return
   }
 
