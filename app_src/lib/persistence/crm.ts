@@ -11,7 +11,7 @@ import {
 } from '@/lib/crm/stableId'
 import { crmDateOnly } from '@/lib/crm/dateOnly.mjs'
 import { suiteCrmEmailAddressAttributes } from '@/lib/crm/emailAddressHeaders'
-import { crmParticipantEmailCandidatesSql, orderOrdinarySharedGmailContacts, ordinaryGmailArchiveAddress } from '@/lib/crm/participantEligibility'
+import { crmParticipantEmailCandidatesSql, lateContactGmailAdmissionSql, orderOrdinarySharedGmailContacts, ordinaryGmailArchiveAddress } from '@/lib/crm/participantEligibility'
 import { suiteCrmOpportunitySalesStage } from '@/lib/crm/suiteCrmOpportunityStage'
 import type { SuiteCrmMeetingProjectionReadback } from '@/lib/crm/suiteCrmClient'
 import type { SuiteCrmEmailProjectionReadback, SuiteCrmSharedEmailProjection, SuiteCrmSharedEmailProjectionReadback } from '@/lib/crm/suiteCrmNativeEmailProjection'
@@ -3309,6 +3309,7 @@ export type ReviewedGmailInteractionInput = {
   admissionScope?: CaseyGmailScope
   firstSeenLabelIds?: string[]
   decisionKind?: 'review' | 'correction' | 'late-contact'
+  lateContactEmail?: string
   correctionReason?: string
 }
 
@@ -3575,6 +3576,20 @@ async function prepareReviewedGmailInteractionWithClient(client: PoolClient, inp
   const participantEmails = new Set(input.participantEmails.map((email) => clean(email).toLowerCase()))
   const contactIds = uniqueUuidList(input.contactTargets.map((target) => target.id))
   if (contactIds.length !== input.contactTargets.length) throw refuse()
+  if (input.decisionKind === 'late-contact') {
+    // Recheck the same admission under the owner/source/participant locks,
+    // including membership in the original intake workspace. A previously
+    // displayed candidate is not authority to attach it to another pipeline.
+    const address = clean(input.lateContactEmail).toLowerCase()
+    if (input.legacyAdoption || input.admissionScope || !address
+      || !input.contactTargets.some(target => target.email === address)) throw refuse()
+    const admitted = await client.query<{ id: string; ids: string[] }>(lateContactGmailAdmissionSql(true), [
+      input.ownerEmail, input.pipelineId, scope.rows[0].workspace_organization_id, input.mailboxIdentity.mailboxId,
+      address, [input.providerMessageId], input.connectionId, ordinaryGmailArchiveAddress(),
+    ])
+    if (admitted.rows.length !== 1 || admitted.rows[0].id !== cached.id
+      || contactIds.some(id => !admitted.rows[0].ids.includes(id))) throw refuse()
+  }
   const contacts = await client.query<{ id: string; reference_code: string; email: string; organization_id: string | null; active: boolean }>(
     `SELECT id::text, reference_code, lower(btrim(email)) AS email, organization_id::text,
        ${activeCrmRecordSql('contact')} AS active

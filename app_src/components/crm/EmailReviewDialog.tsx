@@ -26,6 +26,19 @@ function exactContactChoices(message: EmailReviewCandidate) {
     && message.participantContactIds.includes(contact.id) && message.participantEmails.includes(contact.email))
 }
 
+// Suggest all exact same-company participants only after the owner checks a
+// message. Never select mail, pick between companies, or apply automatically.
+export function initialEmailSelection(message: EmailReviewCandidate, participant?: string): Selection {
+  const options = exactContactChoices(message)
+  if (participant && !message.legacy && !message.admissionScope
+    && options.some(contact => contact.email === participant.trim().toLowerCase())
+    && options.length <= 25 && new Set(options.map(contact => contact.email)).size === options.length
+    && new Set(options.map(contact => contact.organizationId)).size === 1) {
+    return { contactIds: options.map(contact => contact.id), primaryOrganizationReference: options[0].organizationReference }
+  }
+  return { contactIds: [], primaryOrganizationReference: '' }
+}
+
 export function validMailboxLabelPreview(value: unknown, now = Date.now()): value is MailboxLabelPreview {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   if (Object.keys(value).sort().join(',') !== 'expectedDigest,expiresAt,newAccountEmail,oldAccountEmail,required') return false
@@ -94,8 +107,9 @@ export function emailReviewCommand(input: { pipelineId: string; connectionId: st
     ...(input.decisionKind === 'late-contact' ? { participantEmail: input.participantEmail.trim().toLowerCase() } : {}) }
 }
 
-export function EmailReviewFields({ candidates, selections, disabled, onSelection }: {
+export function EmailReviewFields({ candidates, selections, disabled, onSelection, lateParticipant }: {
   candidates: EmailReviewCandidate[]; selections: Record<string, Selection>
+  lateParticipant?: string
   disabled: boolean; onSelection: (messageId: string, selection: Selection | null) => void
 }) {
   return <Stack gap={2}>
@@ -106,7 +120,7 @@ export function EmailReviewFields({ candidates, selections, disabled, onSelectio
       const companies = [...new Map(chosen.map(contact => [contact.organizationId, contact])).values()]
       return <Stack key={message.messageId} gap={1} sx={{ border: 1, borderColor: 'divider', borderRadius: 1, p: 1.5 }}>
         <FormControlLabel control={<Checkbox checked={Boolean(selected)} disabled={disabled}
-          onChange={(_, checked) => onSelection(message.messageId, checked ? { contactIds: [], primaryOrganizationReference: '' } : null)} />}
+          onChange={(_, checked) => onSelection(message.messageId, checked ? initialEmailSelection(message, lateParticipant) : null)} />}
           label={<Typography sx={{ overflowWrap: 'anywhere' }}>{message.subject}</Typography>} />
         <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>
           Message {message.messageId} · {message.receivedAt} · {message.admissionScope === 'casey-reviewed-two-v1'
@@ -210,6 +224,7 @@ export default function EmailReviewDialog({ pipelineId, onApplied }: {
           throw new Error('Both reviewed Casey messages are required. No recovery was applied.')
         }
         setCandidates((body.messages || []).slice(0, admissionScope ? 2 : 25))
+        if (exactParticipant && !body.messages?.length) setNotice('No eligible cached messages found. Check the exact address, company and selected mailbox.')
       }
     } catch (cause) { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Cached messages could not be loaded') }
     finally { finish(controller) }
@@ -331,7 +346,8 @@ export default function EmailReviewDialog({ pipelineId, onApplied }: {
       <DialogTitle>Review selected Gmail messages</DialogTitle>
       <DialogContent><Stack gap={2} sx={{ pt: 1 }}>
         <Alert severity="info">One email can appear in both company histories. Contacts keep their own company. This does not add pipeline readers or make a rule for future messages in the thread.</Alert>
-        <Typography variant="body2">Review at most 25 selected cached messages. Historical recovery uses the original fixed three messages or a separate reviewed Casey pair, never a combined five-message batch or mailbox replay.</Typography>
+        <Typography variant="body2">Added a contact after receiving or sending email? Choose “Reconcile a newly added contact” to find earlier messages by exact address. Review up to 25 messages at a time.</Typography>
+        {decisionKind !== 'late-contact' && <Typography variant="body2">Legacy recovery remains limited to the fixed three messages or a separate reviewed Casey pair. It never replays the mailbox.</Typography>}
         {error && <Alert severity="error">{error}</Alert>}{notice && <Alert severity="success">{notice}</Alert>}
         {busy && <CircularProgress size={22} aria-label="Working on selected email review" />}
         <TextField select label="Linked Google mailbox" value={connectionId} disabled={busy} onChange={event => {
@@ -372,10 +388,11 @@ export default function EmailReviewDialog({ pipelineId, onApplied }: {
           <TextField label="Exact participant email" type="email" value={participantEmail} disabled={busy} inputProps={{ maxLength: 254 }}
             onChange={event => { invalidate(); setParticipantEmail(event.target.value); setCandidates([]); setSelections({}) }} />
           <Button disabled={busy || repairingMailbox || !mailbox?.verified || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(participantEmail.trim())}
-            onClick={() => { void loadCandidates(connectionId, participantEmail) }}>Find bounded cached participant messages</Button>
+            onClick={() => { void loadCandidates(connectionId, participantEmail) }}>Find earlier messages</Button>
         </Stack>}
         {mailbox?.verified && decisionKind !== 'late-contact' && <Button disabled={busy || repairingMailbox} onClick={() => { void loadCandidates(connectionId) }}>Refresh cached candidates</Button>}
         <EmailReviewFields candidates={candidates} selections={selections} disabled={busy || repairingMailbox}
+          lateParticipant={decisionKind === 'late-contact' ? participantEmail : undefined}
           onSelection={(messageId, selection) => { invalidate(); setSelections(current => {
             const next = { ...current }; if (selection) next[messageId] = selection; else delete next[messageId]; return next
           }) }} />

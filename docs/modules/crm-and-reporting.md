@@ -185,6 +185,22 @@ verification; the saved label is not a grant-continuity or historical proof.
 
 Previously missed messages are not recovered by resetting a mailbox cursor. The owner-only `POST /api/crm/email-recovery` accepts one active workspace pipeline, its owner's selected Gmail connection, and 1–25 exact Gmail message IDs. It requires a real, non-impersonated same-origin session. The default dry run returns a content/routing digest and proposed references without changing CRM or Gmail. An explicit apply must supply that digest; it refetches the messages, rejects changed content or routing and rechecks current pipeline membership before staging. Drafts, spam, trash, authentication codes and messages routed outside the reviewed pipeline are ineligible. Recovery is audited and idempotent, queues normal CRM synchronization, never sends mail, and does not alter polling cursors. Review each bounded selection and verify the resulting CRM/SuiteCRM activity before expanding it.
 
+For a contact created after a message arrived, use **CRM → Interactions →
+Review email → Reconcile a newly added contact**. Select the verified mailbox,
+enter the contact's exact email and choose **Find earlier messages**. Review
+the proposed contacts and primary company for each checked message before
+previewing. A checked message with one matching company suggests its actual
+participants; no messages are automatically selected or applied.
+
+This lookup can follow verified Gmail intake in the same owner's default
+pipeline, even when that intake workspace differs from the contact's. It
+requires active access to both, the original selected connection and canonical
+mailbox, and unambiguous header matches in the target pipeline. It excludes
+archive, explicit-marker and legacy recovery records. This is not a general
+cross-workspace inbox. Preview and Apply recheck eligibility. Existing messages
+keep their identity, original time and prior links. Contact creation does not
+move the polling cursor or automatically publish historical email.
+
 The separately reviewed historical Casey pair has two exact actions in the
 matching BPO pipeline/mailbox's review dialog. The retained-cache action
 (`casey-reviewed-two-v1`) verifies both pinned cache records against fresh

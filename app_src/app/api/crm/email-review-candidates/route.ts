@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { isBrowserSameOriginRequest } from '@/lib/browserSameOrigin'
 import { readCaseyFirstSeenGmailCandidates } from '@/lib/crm/emailIngestion'
+import { lateContactGmailAdmissionSql, ordinaryGmailArchiveAddress } from '@/lib/crm/participantEligibility'
 import { CASEY_FIRST_SEEN_SCOPE } from '@/lib/crm/caseyGmailReview'
 import { isPostgresStorageEnabled } from '@/lib/persistence/config'
 import { query } from '@/lib/persistence/postgres'
@@ -69,7 +70,7 @@ export async function GET(req: NextRequest) {
       || (admissionScope !== null && !caseyPair && !firstSeen)
       || ((caseyPair || firstSeen) && (participantEmail !== '' || pipelineId !== LEGACY_PIPELINE || connectionId !== CASEY_CONNECTION
         || (rawIds !== null && [...messageIds].sort().join() !== [...CASEY_MESSAGES].sort().join())))
-      || (participantEmail && (participantEmail.length > 254 || !EMAIL.test(participantEmail)))
+      || (req.nextUrl.searchParams.has('participantEmail') && (participantEmail.length > 254 || !EMAIL.test(participantEmail)))
       || (rawIds !== null && (!messageIds.length || messageIds.length > 25
         || messageIds.some(id => !GMAIL_ID.test(id)) || new Set(messageIds).size !== messageIds.length))) {
       return json({ ok: false, error: 'Provide a pipeline, linked mailbox, and bounded candidate selection' }, 400)
@@ -117,13 +118,17 @@ export async function GET(req: NextRequest) {
           OR ($2::uuid=$7::uuid AND message.external_thread_id=$8
             AND message.external_message_id=ANY($9::text[])
             AND (message.mailbox_id IS NULL OR message.mailbox_id=$4::uuid)))`
+    // Only exact-contact review can follow an owner's verified default intake
+    // into the active pipeline. Never classify it as an unverified legacy row.
+    const late = Boolean(participantEmail)
     const result = await query<{
       message_id: string; thread_id: string; subject: string; received_at: string | Date
       participant_emails: string[]; participant_contacts: unknown; legacy: boolean
     }>(`WITH owned_cached_candidates AS (
       SELECT message.external_message_id AS message_id, message.external_thread_id AS thread_id,
         left(message.subject, 500) AS subject, message.received_at,
-        (${caseyPair ? 'true' : "source_pipeline.workspace_organization_id IS DISTINCT FROM $3::uuid OR message.mailbox_id IS NULL"}) AS legacy,
+        (${late ? 'false' : caseyPair ? 'true' : "source_pipeline.workspace_organization_id IS DISTINCT FROM $3::uuid OR message.mailbox_id IS NULL"}) AS legacy,
+        ${late ? 'admission.ids AS allowed_contact_ids,' : ''}
         ARRAY(SELECT DISTINCT lower(btrim(mailbox_header->>'address'))
           FROM unnest(ARRAY['from','to','cc','bcc']) AS header_kind(kind)
           CROSS JOIN LATERAL jsonb_array_elements(CASE
@@ -132,6 +137,7 @@ export async function GET(req: NextRequest) {
           WHERE jsonb_typeof(mailbox_header->'address')='string'
           ORDER BY 1) AS participant_emails
       FROM crm_inbound_messages message
+      ${late ? `JOIN (${lateContactGmailAdmissionSql()}) admission ON admission.id=message.id` : ''}
       JOIN pipeline_spaces source_pipeline ON source_pipeline.id=message.pipeline_id
         AND source_pipeline.owner_email=message.owner_email AND NOT source_pipeline.reference_access_disabled
       JOIN app_users source_owner ON source_owner.email=source_pipeline.owner_email AND source_owner.status='active'
@@ -142,7 +148,7 @@ export async function GET(req: NextRequest) {
         AND message.raw_metadata->'emailAddressHeaders'->>'version'='1'
         AND jsonb_array_length(CASE WHEN jsonb_typeof(message.raw_metadata->'emailAddressHeaders'->'from')='array'
           THEN message.raw_metadata->'emailAddressHeaders'->'from' ELSE '[]'::jsonb END)=1
-        AND ${historicalPredicate}
+        AND ${late ? 'message.mailbox_id=$4::uuid' : historicalPredicate}
         AND (cardinality($6::text[])=0 OR message.external_message_id=ANY($6::text[]))
     ) SELECT candidate.*, (
         SELECT COALESCE(jsonb_agg(choice.option ORDER BY choice.id), '[]'::jsonb)
@@ -155,6 +161,7 @@ export async function GET(req: NextRequest) {
           FROM crm_contacts contact
           JOIN crm_organizations company ON company.id=contact.organization_id AND company.pipeline_id=contact.pipeline_id
           WHERE contact.pipeline_id=$2::uuid
+            ${late ? 'AND contact.id=ANY(candidate.allowed_contact_ids)' : ''}
             AND lower(btrim(contact.email))=ANY(candidate.participant_emails)
             AND COALESCE(lower(contact.source_payload->>'archived'),'false') NOT IN ('true','1','yes')
             AND COALESCE(lower(company.source_payload->>'archived'),'false') NOT IN ('true','1','yes')
@@ -165,9 +172,10 @@ export async function GET(req: NextRequest) {
       FROM owned_cached_candidates candidate
       WHERE ($5='' OR $5=ANY(candidate.participant_emails))
       ORDER BY candidate.legacy DESC,candidate.received_at DESC,candidate.message_id LIMIT 25`,
-    [actor.email, pipelineId, actor.organizationId, mailbox.mailboxId, participantEmail,
-      messageIds, LEGACY_PIPELINE, LEGACY_THREAD, caseyPair ? CASEY_MESSAGES : LEGACY_MESSAGES,
-      ...(caseyPair ? [CASEY_INTAKE_PIPELINE, CASEY_MESSAGES[0], CASEY_CACHES[0], CASEY_MESSAGES[1], CASEY_CACHES[1]] : [])])
+    [actor.email, pipelineId, actor.organizationId, mailbox.mailboxId, participantEmail, messageIds,
+      ...(late ? [connectionId, ordinaryGmailArchiveAddress()] : [LEGACY_PIPELINE, LEGACY_THREAD,
+        caseyPair ? CASEY_MESSAGES : LEGACY_MESSAGES,
+        ...(caseyPair ? [CASEY_INTAKE_PIPELINE, CASEY_MESSAGES[0], CASEY_CACHES[0], CASEY_MESSAGES[1], CASEY_CACHES[1]] : [])])])
     if (caseyPair && (result.rows.map(row => row.message_id).sort().join() !== [...CASEY_MESSAGES].sort().join()
       || result.rows.some(row => row.thread_id !== LEGACY_THREAD))) {
       return json({ ok: false, error: 'Both exact retained Casey messages are required; the historical records may have changed' }, 409)
