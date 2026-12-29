@@ -63,9 +63,53 @@ test('shared worker makes a single bounded native call with both companies and t
   assert.equal(Object.hasOwn(proof,'attributes'),false)
 })
 
+test('shared worker renders supplementary characters only in the native copy, identically on retry', async () => {
+  const {payload}=job(), calls=[]
+  payload.attributes.name='Réponse 😊'
+  payload.attributes.description='漢字 → café\n> Quoted 😊 𠀀 🚀\n> plain text & <tag>'
+  const before=copy(payload)
+  const {projectSuiteCrmSharedEmail}=transport()
+  for (let attempt=0;attempt<2;attempt++) {
+    const proof=await projectSuiteCrmSharedEmail(payload,async (path,init)=>{
+      calls.push(JSON.parse(init.body))
+      return nativeReadback()
+    })
+    assert.equal(proof.sharedPublication.sourceRevision,sourceRevision)
+  }
+  assert.deepEqual(payload,before)
+  assert.equal(calls.length,2)
+  assert.deepEqual(calls[0],calls[1])
+  assert.deepEqual(calls[0].projection.attributes,{...before.attributes,
+    name:'Réponse [U+1F60A]',
+    description:'漢字 → café\n> Quoted [U+1F60A] [U+20000] [U+1F680]\n> plain text & <tag>',
+  })
+})
+
+test('shared worker rejects malformed Unicode and byte overflow after rendering before any dispatch', async () => {
+  const {projectSuiteCrmSharedEmail}=transport()
+  let sends=0
+  for (const [key,value] of [['name','a'.repeat(247)+'😊'],['description','é'.repeat(49_996)+'😊'],
+    ['name','\ud800'],['description','x\udfff']]) {
+    const {payload}=job()
+    payload.attributes[key]=value
+    await assert.rejects(projectSuiteCrmSharedEmail(payload,async()=>{sends++;return nativeReadback()}),/held/)
+  }
+  assert.equal(sends,0)
+  const {payload}=job()
+  payload.attributes.name='a'.repeat(246)+'😊'
+  payload.attributes.description='é'.repeat(49_995)+'a😊'
+  const sizes=[]
+  await projectSuiteCrmSharedEmail(payload,async (path,init)=>{
+    const {name,description}=JSON.parse(init.body).projection.attributes
+    sizes.push(Buffer.byteLength(name),Buffer.byteLength(description))
+    return nativeReadback()
+  })
+  assert.deepEqual(sizes,[255,100_000])
+})
+
 test('config, scope, collisions, prior snapshot or response drift never produce a shared receipt', async () => {
   for (const [configure, mutate] of [
-    [{}, _=>{}], [{...env,CLAWPILOT_SUITECRM_SHARED_EMAIL_WORKSPACE_ID:'incorrect'}, _=>{}],
+    [{}, ()=>{}], [{...env,CLAWPILOT_SUITECRM_SHARED_EMAIL_WORKSPACE_ID:'incorrect'}, ()=>{}],
     [env, p=>{p.pipelineId=suiteCrmId}], [env,p=>{p.sharedEmailProjection.workspaceId=localId}],
     [env,p=>{p.sharedEmailProjection.accounts.push('CUSTOMER')}], [env,p=>{p.emailProjection={}}],
     [env,p=>{p.previousSuiteCrmModule='Notes'}], [env,p=>{p.sharedEmailProjection.previousManaged.accounts=['old']}],
