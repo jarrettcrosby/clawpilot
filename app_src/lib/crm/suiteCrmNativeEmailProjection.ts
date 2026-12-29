@@ -245,6 +245,14 @@ function sharedBindings(value: unknown, accounts: string[], contacts: string[]) 
   return result
 }
 
+/** The stock SuiteCRM Email tables use utf8mb3. Render supplementary code
+ * points as plain text only on the shared worker's wire copy. Never round-trip
+ * through HTML or change the original interaction, job, or source revision. */
+function sharedEmailText(value: string) {
+  if (/[\uD800-\uDFFF]/u.test(value)) return refuse() // unpaired surrogate
+  return value.replace(/[\u{10000}-\u{10FFFF}]/gu, char => `[U+${char.codePointAt(0)!.toString(16).toUpperCase()}]`)
+}
+
 /** One guarded native operation, not separate save/link requests. The native
  * route must settle an exact already committed copy without creating another. */
 export async function projectSuiteCrmSharedEmail(record: SharedEmailRecord, request: Request): Promise<SuiteCrmSharedEmailProjectionReadback> {
@@ -257,6 +265,8 @@ export async function projectSuiteCrmSharedEmail(record: SharedEmailRecord, requ
       || typeof raw.sourceRevision !== 'string' || !EXACT_HASH.test(raw.sourceRevision)
       || (raw.expectedBeforeFingerprint !== null && (typeof raw.expectedBeforeFingerprint !== 'string' || !EXACT_HASH.test(raw.expectedBeforeFingerprint)))) return refuse()
     const attributes = emailAttributes(record.attributes)
+    attributes.name = sharedEmailText(attributes.name)
+    attributes.description = sharedEmailText(attributes.description)
     if (!attributes.assigned_user_id || id(attributes.assigned_user_id).length > 36 || !attributes.from_addr_name
       || Buffer.byteLength(attributes.description, 'utf8') > 100_000 || Buffer.byteLength(attributes.name, 'utf8') > 255) return refuse()
     const accounts = sharedNativeIds(raw.accounts), contacts = sharedNativeIds(raw.contacts)
